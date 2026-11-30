@@ -389,7 +389,8 @@ func blockCommentEnd(sql string, i int) int {
 	return len(sql)
 }
 
-// quotedEnd is the end of the string literal at i: '' is a quote in it, and \' too in an E'' string.
+// quotedEnd is the end of the string literal at i: two quotes are a quote in it, and so is a backslash
+// and a quote in an E-string.
 func quotedEnd(sql string, i int, escapes bool) int {
 	for j := i + 1; j < len(sql); j++ {
 		switch {
