@@ -6,6 +6,7 @@
 // It writes N_outbox.{up,down}.sql and N+1_processed_events.{up,down}.sql, rendered by outbox.Migration and
 // inbox.Migration. It never overwrites a file, and refuses when the directory already creates one of the
 // tables: a template change of a later version is a new migration written by hand (see the README).
+// -skip-table-check lifts that refusal, for tables dropped or renamed since.
 package main
 
 import (
@@ -13,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,7 +45,7 @@ type config struct {
 	dir                                  string
 	outboxTable, failedTable, inboxTable string
 	only                                 string
-	dryRun                               bool
+	dryRun, skipTableCheck               bool
 }
 
 type file struct {
@@ -97,6 +99,9 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.StringVar(&cfg.inboxTable, "inbox-table", "processed_events", "the inbox table, as inbox.Options.Table")
 	fs.StringVar(&cfg.only, "only", "", "outbox or inbox: write the files of one side only")
 	fs.BoolVar(&cfg.dryRun, "dry-run", false, "print the files instead of writing them")
+	fs.BoolVar(&cfg.skipTableCheck, "skip-table-check", false,
+		"write the files although an up migration of the directory creates one of the tables, for tables "+
+			"dropped or renamed since; files are still never overwritten")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
@@ -156,12 +161,18 @@ func plan(cfg config, ver string) ([]file, error) {
 	if err != nil {
 		return nil, err
 	}
-	files, err := render(cfg, ver, next(entries))
+	seq, err := next(entries)
 	if err != nil {
 		return nil, err
 	}
-	if err = refuseCreated(cfg.dir, entries, tables); err != nil {
+	files, err := render(cfg, ver, seq)
+	if err != nil {
 		return nil, err
+	}
+	if !cfg.skipTableCheck {
+		if err = refuseCreated(cfg.dir, entries, tables); err != nil {
+			return nil, err
+		}
 	}
 	for _, f := range files {
 		if _, statErr := os.Lstat(filepath.Join(cfg.dir, f.name)); !errors.Is(statErr, os.ErrNotExist) {
@@ -183,23 +194,27 @@ type sequence struct {
 
 // next is the number after the highest one of the directory, as wide as that one's prefix: the files sort
 // by name as migrate orders them.
-func next(entries []os.DirEntry) sequence {
+func next(entries []os.DirEntry) (sequence, error) {
 	last := sequence{width: defaultWidth}
 	for _, e := range entries {
 		m := numbered.FindStringSubmatch(e.Name())
 		if m == nil || e.IsDir() {
 			continue
 		}
+		// migrate reads the version as a uint64 too
 		n, err := strconv.ParseUint(m[1], 10, 64)
 		if err != nil {
-			continue
+			return sequence{}, fmt.Errorf("%s: the version %s is not a migrate version: %w", e.Name(), m[1], err)
 		}
 		if n > last.n || (n == last.n && len(m[1]) > last.width) {
 			last = sequence{n: n, width: len(m[1])}
 		}
 	}
+	if last.n > math.MaxUint64-2 {
+		return sequence{}, fmt.Errorf("the version %d leaves no room for two more", last.n)
+	}
 
-	return sequence{n: last.n + 1, width: last.width}
+	return sequence{n: last.n + 1, width: last.width}, nil
 }
 
 func (s sequence) plus(k uint64) string {
@@ -289,19 +304,106 @@ func moduleVersion(info *debug.BuildInfo) string {
 	return "(devel)"
 }
 
-// createTable matches CREATE TABLE of a name, quoted or not, schema-qualified or not, IF NOT EXISTS or not.
+// createTable matches CREATE TABLE of a name, quoted or not, qualified by a schema (and a database) or not,
+// IF NOT EXISTS or not. It reads code, as code returns it.
 func createTable(name string) *regexp.Regexp {
 	q := regexp.QuoteMeta(name)
 
 	return regexp.MustCompile(`(?i)\bcreate\s+(?:(?:global\s+|local\s+)?(?:temp|temporary)\s+|unlogged\s+)?` +
-		`table\s+(?:if\s+not\s+exists\s+)?(?:(?:"[^"]+"|[a-z_][a-z0-9_$]*)\s*\.\s*)?(?:"` + q + `"|` + q +
+		`table\s+(?:if\s+not\s+exists\s+)?(?:(?:"[^"]+"|[a-z_][a-z0-9_$]*)\s*\.\s*){0,2}(?:"` + q + `"|` + q +
 		`(?:[^a-z0-9_$]|$))`)
 }
 
-var (
-	lineComment  = regexp.MustCompile(`--[^\n]*`)
-	blockComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
-)
+// code blanks the comments and the string literals of a migration, so that commented-out DDL is not read as
+// DDL and a "--" in a string does not hide the statement after it. Dollar-quoted bodies are kept: a DO block
+// can create a table.
+func code(sql string) string {
+	out := []byte(sql)
+	blank := func(from, to int) {
+		for i := from; i < to; i++ {
+			if out[i] != '\n' {
+				out[i] = ' '
+			}
+		}
+	}
+	for i := 0; i < len(sql); {
+		switch {
+		case strings.HasPrefix(sql[i:], "--"):
+			end := strings.IndexByte(sql[i:], '\n')
+			if end < 0 {
+				end = len(sql) - i
+			}
+			blank(i, i+end)
+			i += end
+		case strings.HasPrefix(sql[i:], "/*"):
+			end := blockCommentEnd(sql, i)
+			blank(i, end)
+			i = end
+		case sql[i] == '\'':
+			end := quotedEnd(sql, i, i > 0 && (sql[i-1] == 'E' || sql[i-1] == 'e'))
+			blank(i, end)
+			i = end
+		case sql[i] == '$' && dollarTag.MatchString(sql[i:]):
+			tag := dollarTag.FindString(sql[i:])
+			end := strings.Index(sql[i+len(tag):], tag)
+			if end < 0 {
+				return string(out)
+			}
+			i += len(tag) + end + len(tag)
+		case sql[i] == '"':
+			// a quoted identifier: kept, but a "--" in it is no comment
+			end := strings.IndexByte(sql[i+1:], '"')
+			if end < 0 {
+				return string(out)
+			}
+			i += end + 2 //nolint:mnd // the two quotes
+		default:
+			i++
+		}
+	}
+
+	return string(out)
+}
+
+var dollarTag = regexp.MustCompile(`^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$`)
+
+// blockCommentEnd is the end of the comment at i; PostgreSQL nests block comments.
+func blockCommentEnd(sql string, i int) int {
+	depth := 0
+	for i < len(sql) {
+		switch {
+		case strings.HasPrefix(sql[i:], "/*"):
+			depth++
+			i += 2
+		case strings.HasPrefix(sql[i:], "*/"):
+			depth--
+			i += 2
+			if depth == 0 {
+				return i
+			}
+		default:
+			i++
+		}
+	}
+
+	return len(sql)
+}
+
+// quotedEnd is the end of the string literal at i: '' is a quote in it, and \' too in an E'' string.
+func quotedEnd(sql string, i int, escapes bool) int {
+	for j := i + 1; j < len(sql); j++ {
+		switch {
+		case escapes && sql[j] == '\\':
+			j++
+		case sql[j] == '\'' && j+1 < len(sql) && sql[j+1] == '\'':
+			j++
+		case sql[j] == '\'':
+			return j + 1
+		}
+	}
+
+	return len(sql)
+}
 
 // refuseCreated fails when an up migration of the directory already creates one of the tables: the command
 // would add a second migration of the same table.
@@ -320,11 +422,12 @@ func refuseCreated(dir string, entries []os.DirEntry, tables []string) error {
 		if err != nil {
 			return err
 		}
-		sql := blockComment.ReplaceAllString(lineComment.ReplaceAllString(string(content), ""), "")
+		sql := code(string(content))
 		for i, p := range patterns {
 			if p.MatchString(sql) {
 				return fmt.Errorf("%s already creates the table %s: the migrations are there. After an upgrade "+
-					"that changes the tables, write the difference as a new migration by hand", path, tables[i])
+					"that changes the tables, write the difference as a new migration by hand; if that table "+
+					"was dropped or renamed since, run again with -skip-table-check", path, tables[i])
 			}
 		}
 	}

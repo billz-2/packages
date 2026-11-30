@@ -108,8 +108,27 @@ func TestNext_FollowsTheWidthOfTheDirectory(t *testing.T) {
 		}
 		entries, err := os.ReadDir(dir)
 		require.NoError(t, err)
-		assert.Equal(t, tc.want, next(entries).plus(0), "%v", tc.files)
+		seq, err := next(entries)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, seq.plus(0), "%v", tc.files)
 	}
+}
+
+// migrate reads a version as a uint64: a longer one is no migrate file, and the last two leave no room.
+func TestRun_RefusesAVersionMigrateCannotRead(t *testing.T) {
+	for name, want := range map[string]string{
+		"123456789012345678901_x.up.sql": "is not a migrate version",
+		"18446744073709551614_x.up.sql":  "leaves no room for two more",
+	} {
+		dir := dirWith(t, name, "SELECT 1;")
+		r := runIn(t, dir)
+		assert.Equal(t, 1, r.code, name)
+		assert.Contains(t, r.stderr, want, name)
+		assert.Len(t, names(t, dir), 1, "nothing written: %s", name)
+	}
+	r := runIn(t, dirWith(t, "18446744073709551613_x.up.sql", "SELECT 1;"), "-dry-run")
+	require.Equal(t, 0, r.code, r.stderr)
+	assert.Contains(t, r.stdout, "18446744073709551615_processed_events.up.sql")
 }
 
 func TestRun_TheContentIsTheMigrationWithAHeader(t *testing.T) {
@@ -190,6 +209,13 @@ func TestRun_RefusesADirectoryThatCreatesATable(t *testing.T) {
 		"CREATE TABLE IF NOT EXISTS public.outbox_failed(id BIGINT);",
 		`CREATE UNLOGGED TABLE "public"."processed_events" (id BIGINT);`,
 		"BEGIN;\nCREATE\n  TABLE\tProcessed_Events (id BIGINT);\nCOMMIT;",
+		"CREATE TABLE mydb.public.outbox (id BIGINT);",
+		"/* the tables -- of the outbox */ CREATE TABLE outbox (id BIGINT);",
+		"/* nested /* comment */ still a comment */ CREATE TABLE outbox (id BIGINT);",
+		"SELECT '--'; CREATE TABLE outbox (id BIGINT);",
+		"SELECT 'it''s', E'\\' -- '; CREATE TABLE outbox (id BIGINT);",
+		`CREATE TABLE "a--b" (id INT); CREATE TABLE outbox (id BIGINT);`,
+		"DO $body$ BEGIN CREATE TABLE outbox (id BIGINT); END $body$;",
 	} {
 		dir := dirWith(t, "000003_mine.up.sql", ddl)
 		r := runIn(t, dir)
@@ -202,7 +228,11 @@ func TestRun_RefusesADirectoryThatCreatesATable(t *testing.T) {
 func TestRun_DoesNotRefuseOtherTables(t *testing.T) {
 	dir := dirWith(t,
 		"000001_mine.up.sql", "CREATE TABLE outbox_archive (id BIGINT);\nCREATE TABLE my_outbox (id BIGINT);\n"+
-			"-- CREATE TABLE outbox (id BIGINT);\n/* CREATE TABLE processed_events (id BIGINT); */",
+			"-- CREATE TABLE outbox (id BIGINT);\n/* CREATE TABLE processed_events (id BIGINT); */\n"+
+			"SELECT 1; -- x /* CREATE TABLE outbox (id BIGINT);\n"+
+			"/* a /* nested */ CREATE TABLE outbox (id BIGINT); */\n"+
+			"COMMENT ON TABLE outbox_archive IS 'CREATE TABLE outbox (id BIGINT)';\n"+
+			"SELECT $$ it's $$; -- CREATE TABLE outbox_failed (id BIGINT);",
 		"000001_mine.down.sql", "CREATE TABLE outbox (id BIGINT);") // a down file creates nothing that is applied
 	r := runIn(t, dir)
 	require.Equal(t, 0, r.code, r.stderr)
@@ -212,6 +242,17 @@ func TestRun_DoesNotRefuseOtherTables(t *testing.T) {
 }
 
 // Inventory's 000190 and 000191 already create the three tables.
+// A table dropped or renamed since its migration: the caller decides, and files are still never overwritten.
+func TestRun_SkipTableCheck(t *testing.T) {
+	dir := dirWith(t, "000001_old.up.sql", "CREATE TABLE outbox (id BIGINT);",
+		"000002_old.up.sql", "DROP TABLE outbox;")
+	require.Equal(t, 1, runIn(t, dir).code)
+
+	r := runIn(t, dir, "-skip-table-check")
+	require.Equal(t, 0, r.code, r.stderr)
+	assert.Contains(t, names(t, dir), "000003_outbox.up.sql")
+}
+
 func TestRun_RefusesInventorysMigrations(t *testing.T) {
 	dir := t.TempDir()
 	entries, err := os.ReadDir("testdata/inventory")
