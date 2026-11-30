@@ -1,27 +1,395 @@
 # delivery
 
 Reliable Kafka delivery for a service on PostgreSQL: a transactional **outbox** for what it sends, an
-**inbox** for what it consumes.
-
-```
-go get github.com/billz-2/packages/delivery@v0.1.0
-```
+**inbox** for what it consumes, a **runner** for the work after a message's commit, and the **shutdown**
+that stops them in order.
 
 | package | what it does |
 |---|---|
 | `outbox` | writes Kafka records into a table in the caller's transaction; a relay in every pod sends them and deletes each one once Kafka acknowledged it |
 | `outbox/ce` | a cloudevents publisher on top of the outbox (`Push`, `PushTx`), records encoded as the cloudevents `kafka_sarama` sender encodes them |
-| `outbox/outboxprom` | Prometheus metrics of the outbox |
 | `inbox` | records every consumed message in a table: duplicates are skipped, failures are retried in process and kept as dead letters, an offset is marked only once its row is written; same-transaction handlers, deferred (long) handlers |
-| `inbox/inboxprom` | Prometheus metrics of the inbox |
+| `tasks` | runs the work a handler starts after its message committed (never after a rollback), on a context the shutdown ends, with a drain |
+| `shutdown` | stops the service in steps, each with a budget of its own |
+| `outbox/outboxprom`, `inbox/inboxprom`, `tasks/tasksprom` | Prometheus metrics |
+| `cmd/migrations` | writes the go-migrate files of the tables into the service's migration directory |
 
 It is its own Go module, apart from the root `github.com/billz-2/packages`, so that a service can take it
 without upgrading the root module (logger, tracing). The packages import only the standard library, sarama,
 cloudevents (`outbox/ce` only) and the Prometheus client (the `*prom` packages); `imports_test.go` keeps it so.
-They take `database/sql` types and a slog-shaped `Logger` (`Info`, `Warn`, `Error` with key-value pairs).
 
 The first service on it is `billz_inventory_service_v2`; its `docs/outbox.md` and `docs/inbox.md` are the
-runbook of a service in production and show every option below in use.
+runbook of a service in production.
+
+## Quick start: 7 steps
+
+Follow the steps in order. The code of steps 3–6 is copied from `example_test.go`, the whole wiring of an
+order_service-style service in one function, which `go vet` and `go test` compile (`readme_test.go` checks
+that every Go snippet here is in an example). `// …` marks code left out.
+
+### 1. `go get`
+
+```
+go get github.com/billz-2/packages/delivery@v0.2.0
+```
+
+The packages take `database/sql` types (`*sql.DB`, or `*sqlx.DB`, which has the same methods) and read
+PostgreSQL errors through `SQLState()`: `lib/pq` and the `pgx` stdlib driver both work. PostgreSQL 12 or
+later.
+
+### 2. Generate the migrations
+
+From the service's repository root, with the same version as in `go.mod`:
+
+```
+go run github.com/billz-2/packages/delivery/cmd/migrations@v0.2.0 -dir migrations/postgres
+```
+
+```
+wrote migrations/postgres/000042_outbox.up.sql
+wrote migrations/postgres/000042_outbox.down.sql
+wrote migrations/postgres/000043_processed_events.up.sql
+wrote migrations/postgres/000043_processed_events.down.sql
+Pass the same table names to outbox.New(db, outbox.Options{Table: "outbox", FailedTable: "outbox_failed", …}) and inbox.New(db, inbox.Options{Table: "processed_events", …}); the default names need no option. Commit the files; CD applies them before the pods start.
+```
+
+- The numbers follow the highest one in the directory, as wide as it (`migrate create -seq -digits 6`
+  gives 6); an empty directory starts at `000001`.
+- Each file starts with a header: the command, the module version it ran from, and "do not edit".
+- `-outbox-table`, `-failed-table`, `-inbox-table` name the tables (pass the same names to `outbox.New` and
+  `inbox.New`); `-only outbox` or `-only inbox` writes one side; `-dry-run` prints the files and writes
+  nothing.
+- It never overwrites a file. It refuses, with exit code 1, a directory that does not exist and a directory
+  whose `*.up.sql` already creates one of the tables (`CREATE TABLE`, quoted or not, `IF NOT EXISTS` or not).
+  After an upgrade, see [Upgrading](#upgrading).
+
+### 3. The outbox, the publisher and the relay
+
+```go
+// The process context: the shutdown cancels it after the drain of the tasks, not at SIGTERM.
+process, cancel := context.WithCancel(context.Background())
+defer cancel()
+
+db, err := openPool(cfg.DSN, "order-service", cfg.MaxOpenConns) // the main pool
+// …
+relayDB, err := openPool(cfg.DSN, "order-outbox-relay", 2) // pools of their own
+// …
+heartbeatDB, err := openPool(cfg.DSN, "order-inbox-heartbeat", 2)
+// …
+obMetrics, err := outboxprom.New(prometheus.DefaultRegisterer, service)
+if err != nil {
+	return err
+}
+ob, err := outbox.New(db, outbox.Options{Service: service, Logger: log, Metrics: obMetrics})
+if err != nil {
+	return err
+}
+if err = check(process, ob.Check); err != nil {
+	return err // the migrations are not applied
+}
+
+kafkaConfig := sarama.NewConfig()
+outbox.ProducerConfig(kafkaConfig) // acks=all, idempotent, one request in flight
+client, err := sarama.NewClient(cfg.Brokers, kafkaConfig)
+if err != nil {
+	return err
+}
+producer, err := outbox.NewProducer(client)
+if err != nil {
+	return err
+}
+pub := ce.NewPublisher(ob, ce.Options{PartitionKeyExtension: "partitionkey",
+	MaxMessageBytes: kafkaConfig.Producer.MaxMessageBytes})
+pub.AddTopic("v2.order_service.sale.deleted") // Push refuses a topic that was not added
+pub.AddTopic("v2.order_service.sale.delete.failed")
+
+relay, err := ob.Relay(relayDB, producer, outbox.RelayOptions{})
+if err != nil {
+	return err
+}
+relay.Start()
+admin, err := sarama.NewClusterAdmin(cfg.Brokers, sarama.NewConfig())
+if err != nil {
+	return err
+}
+go ob.ReportDurability(process, admin, pub.Topics(), 4) // logs and counts the weak topics; never fails
+```
+
+`openPool` opens a pool with a size and an `application_name`; `check` runs a check with a 10 s timeout.
+Both are in `example_test.go`.
+
+- `Options.Service` is required: the relay's lock key and session name derive from it. Keep `LockKey` and
+  `ApplicationName` fixed once in production: every pod of a table must share the lock, the pods of the
+  previous version during a deploy too.
+- `Check` fails when a table is missing; the pod should exit then, not fail its first business transaction.
+- The relay's pool of 2 connections keeps a busy main pool from stalling it. `outbox.Router` sends each
+  topic through the producer of its choice (for example a separate client for heavy topics).
+- A statement cache on the relay's connections (pgx, prepared statements through pgbouncer) is fine: each
+  round forces a custom plan for its read.
+- `PushTx(ctx, tx, topic, event, key)` writes a record in the business transaction; `Push` writes at once on
+  the outbox's pool. `ce.IsLasting(err)` is a refusal that writing again will not fix (an unknown topic, a
+  record over `MaxMessageBytes`).
+
+### 4. The inbox and the consumers
+
+```go
+inMetrics, err := inboxprom.New(prometheus.DefaultRegisterer, service)
+if err != nil {
+	return err
+}
+in, err := inbox.New(db, inbox.Options{Service: service, DeadRetention: 14 * 24 * time.Hour,
+	Logger: log, Metrics: inMetrics})
+if err != nil {
+	return err
+}
+if err = check(process, in.Check); err != nil {
+	return err
+}
+in.LimitTx(cfg.MaxOpenConns / 2) // InTx transactions open at once; the rest of the pool serves the others
+
+sales := &saleHandlers{pub: pub, runner: runner}
+begin := func(ctx context.Context) (*sql.Tx, func(), error) {
+	tx, beginErr := db.BeginTx(ctx, nil)
+
+	return tx, nil, beginErr
+}
+group, err := sarama.NewConsumerGroup(cfg.Brokers, cfg.GroupID, sarama.NewConfig())
+if err != nil {
+	return err
+}
+consumer := inbox.NewConsumer(group, inbox.ConsumerOptions{Logger: log})
+consumer.Handle("v2.order_service.sale.delete",
+	in.InTx("v2.order_service.sale.delete", begin, sales.delete, inbox.DefaultRetry))
+
+worker, err := in.Worker(inbox.WorkerOptions{HeartbeatDB: heartbeatDB})
+if err != nil {
+	return err
+}
+worker.Start(process) // runs deferred and replayed messages, and the retention
+<-consumer.Run(process)
+```
+
+The handler runs in the message's transaction (`InTx`):
+
+```go
+func (h *saleHandlers) delete(ctx context.Context, m *inbox.Message) error {
+	tx, _ := inbox.Tx(ctx)
+	var req saleDelete
+	if err := json.Unmarshal(m.Value, &req); err != nil {
+		inbox.OnRow(ctx, h.answer(m, "v2.order_service.sale.delete.failed", err))
+
+		return nil // done, with its failure answer
+	}
+
+	_, err := tx.ExecContext(ctx, `DELETE FROM sales WHERE id = $1 AND company_id = $2`,
+		req.SaleID, req.CompanyID)
+	if inbox.Transient(err) {
+		return err // rolled back, runs again by its retry policy
+	} else if err != nil {
+		inbox.OnRow(ctx, h.answer(m, "v2.order_service.sale.delete.failed", err))
+
+		return inbox.Abort(err) // nothing of it commits but the failure answer
+	}
+	deleted := event("sale.deleted", req) // built now, from what the handler holds
+	if err = h.pub.PushTx(ctx, tx, "v2.order_service.sale.deleted", deleted, req.CompanyID); err != nil {
+		return err
+	}
+	// …
+	return nil
+}
+```
+
+`answer` returns the func that `OnRow` takes: it writes the answer event with `pub.PushTx(ctx, tx, …)`, so
+that the answer commits with the inbox row. The consumer name is the first argument of `After`, `InTx` and
+`Defer`; inventory uses the topic. See [The inbox](#the-inbox) for the handler modes, failures, retries and
+dead letters.
+
+### 5. Post-commit tasks with `tasks.Runner`
+
+Create the runner before the handlers that start tasks:
+
+```go
+taskMetrics, err := tasksprom.New(prometheus.DefaultRegisterer, service)
+if err != nil {
+	return err
+}
+runner := tasks.New(process, tasks.WithLogger(log), tasks.WithMetrics(taskMetrics))
+```
+
+In the handler, after its writes:
+
+```go
+saleID, items := req.SaleID, slices.Clone(req.ItemIDs) // take the data now: the task runs after the commit
+h.runner.AfterCommit(ctx, func(ctx context.Context) {
+	refreshSearch(ctx, saleID, items) // after the commit, never after a rollback
+})
+```
+
+- `AfterCommit(ctx, fn)` inside an `InTx` message starts fn on its own goroutine once the message committed,
+  and never if it rolls back (a failed attempt, `Abort`, a refused commit). Outside one it starts fn now.
+  `Go(ctx, fn)` starts fn now, also inside a message.
+- fn gets `inbox.TaskContext(process, ctx)`: the message's values (trace, company, logger fields) without its
+  transaction, row writes and cause slot, and the end of `process`. The worker cancels a message's context as
+  soon as its handler returns; `process` ends at the shutdown.
+- A panic in fn is recovered and logged with its stack. After `Drain` the runner refuses new tasks and logs
+  each one.
+- If the service joins its repositories to the message's transaction through the context (as inventory's
+  `database.Joiner`), pass `tasks.WithDetach(f)` with the f that drops that join: the transaction is over
+  when the task runs.
+
+**Take the data before scheduling.** The task runs after the handler returned; a closure reads its variables
+when it runs, not when it is built. This is the bug of DEV-17528:
+
+```go
+runner.AfterCommit(ctx, func(ctx context.Context) {
+	syncItems(ctx, req.ID, req.Items) // WRONG: reads req.Items after the commit; the handler set it to nil
+})
+
+req.Items = nil
+```
+
+No linter checks it; in review, read each task as `go vet` would report it:
+
+```
+sale.go:42:3: the task reads req.Items after AfterCommit, and the handler sets req.Items after it: take a copy before
+```
+
+The fix (`tasks/example_test.go`, which runs):
+
+```go
+id, items := req.ID, slices.Clone(req.Items) // taken now
+runner.AfterCommit(ctx, func(ctx context.Context) { syncItems(ctx, id, items) })
+
+req.Items = nil // the answer carries no items
+```
+
+### 6. The shutdown
+
+```go
+stop, unsubscribe := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+defer unsubscribe()
+<-stop.Done()
+
+steps := []shutdown.Step{
+	shutdown.Delay("http drain delay", 5*time.Second), // the load balancer takes the pod out
+	{Name: "http server", Budget: 10 * time.Second, Run: server.Shutdown},
+	{Name: "consumers and inbox worker", Budget: 20 * time.Second,
+		Run: shutdown.Together(consumer.Stop, worker.Stop)},
+	runner.DrainStep("post-commit tasks", 8*time.Second),
+	shutdown.Func("cancel the process context", cancel), // ends the tasks the drain left
+	{Name: "outbox relay and kafka clients", Budget: 6 * time.Second, Run: func(context.Context) error {
+		return errors.Join(relay.Close(), producer.Close(), client.Close(), admin.Close())
+	}},
+	{Name: "database pools", Budget: 2 * time.Second, Run: func(context.Context) error {
+		return errors.Join(db.Close(), relayDB.Close(), heartbeatDB.Close())
+	}},
+}
+log.InfoContext(process, "shutting down", "worst_case", shutdown.Worst(steps...).String()) // < the grace period
+shutdown.Run(log, steps...)
+```
+
+| # | step | budget (inventory's) | why here |
+|---|---|---|---|
+| 0 | HTTP drain delay | 5 s | the load balancer and kube-proxy take a terminating pod out a few seconds after SIGTERM |
+| 1 | HTTP server | 10 s | no new request starts a task or writes to the outbox |
+| 2 | consumers and the inbox worker, together | 20 s | no new message; the running ones finish, are recorded and marked; the session commits, the pod leaves the group |
+| 3 | drain the post-commit tasks | 8 s | `process` is still alive: what the tasks write reaches the outbox |
+| 4 | cancel `process` | | ends the tasks the drain left, before the clients and the pools close under them |
+| 5 | relay, producer, Kafka clients | 6 s | the relay sends what the steps before wrote; `Relay.Close` waits up to `CloseTimeout` (5 s) |
+| 6 | database pools | 2 s | last: everything before them uses them |
+
+- `shutdown.Run` gives each step a context that ends at its budget and goes on past a step still running
+  200 ms (`Overrun`) after it. `shutdown.Worst(steps...)` is the longest it can take, 52.2 s for the steps
+  above: keep it below `terminationGracePeriodSeconds` (inventory's is 60 s); a test of the service can pin
+  it.
+- Do not derive `process` from `signal.NotifyContext`: SIGTERM would cancel the tasks before the drain.
+- A message still running at the end of step 2 is cut by step 4 and runs again after the restart.
+- `ExampleRun` in `shutdown/example_test.go` runs this order with stand-ins.
+
+### 7. Metrics and alerts
+
+`outboxprom.New(reg, namespace)`, `inboxprom.New(reg, namespace)` and `tasksprom.New(reg, namespace)`
+register the series with the service's namespace (inventory: `billz_inventory_service_v2`); pass them as
+`Options.Metrics` and `tasks.WithMetrics`.
+
+| metric | |
+|---|---|
+| `<ns>_outbox_sent_total{topic}` | records Kafka acknowledged |
+| `<ns>_outbox_send_failures_total{topic}` | failed sends; each is tried again, or set aside |
+| `<ns>_outbox_set_aside_total{topic}` | records moved to `outbox_failed` |
+| `<ns>_outbox_oldest_row_age_seconds` | age of the oldest row, 0 when empty, read by every relay every 15 s |
+| `<ns>_outbox_kafka_weak_topics` | published topics on which `acks=all` can still lose a record, or that could not be described; -1 when the check did not run |
+| `<ns>_inbox_messages_total{consumer,result}` | `done`, `duplicate`, `retry`, `dead`, `skipped`, `queued` |
+| `<ns>_inbox_tx_duration_seconds{consumer,group}` | an `InTx` attempt's transaction |
+| `<ns>_inbox_tx_slot_wait_seconds{consumer,group}` | the wait for an `InTx` slot of its group (`LimitTx`, `LimitTxGroup`) |
+| `<ns>_inbox_dead_rows` | dead rows kept, read every 60 s |
+| `<ns>_inbox_queued_oldest_age_seconds{consumer}` | the oldest queued message of a deferred consumer |
+| `<ns>_background_tasks_started_total` | post-commit tasks started |
+| `<ns>_background_tasks_abandoned_total{reason}` | tasks that did not finish: `panic`, `drain_timeout`, `refused` (after the drain) |
+
+```
+max(<ns>_outbox_oldest_row_age_seconds) > 60     for 2m   warning
+max(<ns>_outbox_oldest_row_age_seconds) > 300    for 1m   page
+absent(<ns>_outbox_oldest_row_age_seconds)       for 5m   page      # no relay runs
+sum by (topic) (increase(<ns>_outbox_set_aside_total[10m])) > 0     page
+sum by (topic) (increase(<ns>_outbox_send_failures_total[5m])) > 0  warning
+<ns>_outbox_kafka_weak_topics != 0               for 10m  warning   # staging and prod
+increase(<ns>_inbox_messages_total{result="dead"}[15m]) > 0         warning
+increase(<ns>_inbox_messages_total{result="skipped"}[15m]) > 0      page
+<ns>_inbox_queued_oldest_age_seconds > 900                          warning
+increase(<ns>_background_tasks_abandoned_total{reason="panic"}[15m]) > 0   warning
+```
+
+## Logger
+
+Every package takes a slog-shaped `Logger`: `Info`, `Warn`, `Error` with key-value pairs (`shutdown` needs
+`Info` and `Error` only). **`*slog.Logger` satisfies them as it is**; `example_test.go` asserts it. A nil
+`Logger` is `slog.Default()`.
+
+For `github.com/billz-2/packages/pkg/logger`, copy this adapter into the service (for example
+`pkg/logadapter/logadapter.go`). The module does not ship it: it would make the module require the root
+module. It is inventory's `pkg/logadapter`, compiled against the root module v0.4.3 and master's logger.
+
+```go
+// Package logadapter lets the delivery packages log through the service's logger: they take a slog-shaped
+// Logger, with key-value pairs for fields.
+package logadapter
+
+import "github.com/billz-2/packages/pkg/logger"
+
+type Logger struct{ log logger.Logger }
+
+func New(log logger.Logger) Logger { return Logger{log: log} }
+
+func (l Logger) Info(msg string, args ...any)  { l.log.Info(msg, fields(args)...) }
+func (l Logger) Warn(msg string, args ...any)  { l.log.Warn(msg, fields(args)...) }
+func (l Logger) Error(msg string, args ...any) { l.log.Error(msg, fields(args)...) }
+
+// fields reads args as slog does: a key and its value, and "!BADKEY" for a value without a string key.
+func fields(args []any) []logger.Field {
+	var out []logger.Field
+	for len(args) > 0 {
+		key, ok := args[0].(string)
+		if !ok || len(args) == 1 {
+			out = append(out, logger.Any("!BADKEY", args[0]))
+			args = args[1:]
+
+			continue
+		}
+		if err, isErr := args[1].(error); isErr && key == "error" {
+			out = append(out, logger.Error(err))
+		} else {
+			out = append(out, logger.Any(key, args[1]))
+		}
+		args = args[2:]
+	}
+
+	return out
+}
+```
+
+Then `log := logadapter.New(logger.New(cfg.LogLevel, cfg.ServiceName))` and pass `log` wherever the steps
+above pass it.
 
 ## Guarantees and limits
 
@@ -44,8 +412,7 @@ runbook of a service in production and show every option below in use.
 - Order can still break when the round's PostgreSQL session ends while its send is still at Kafka and the
   pod lives on (a partition from PostgreSQL over 60 s, a failover): another pod sends the same rows while
   sarama may still deliver them.
-- `acks=all` is only as strong as the topic: see "Kafka durability" below.
-- PostgreSQL 12 or later.
+- `acks=all` is only as strong as the topic: see [Kafka durability](#kafka-durability).
 
 **Inbox**
 
@@ -65,84 +432,17 @@ runbook of a service in production and show every option below in use.
 - Dead letters stay in the table (status 2) with their payload, headers, error and attempts until
   `DeadRetention`, or for ever when it is 0.
 
-## Plugging a service in
+**Post-commit tasks**
 
-### 1. Migrations
+- A task of an `InTx` message starts only after its commit, and not at all after a rollback. It runs at
+  most once: a task lost with its pod, cut at the shutdown, or refused after the drain is not run again.
+  Whatever must not be lost goes through `PushTx` in the message's transaction (an event a consumer acts
+  on), not in a task.
+- The drain waits for the running tasks, those they start included, up to its budget; the cancel of
+  `process` ends the rest.
+- No limit on the tasks running at once: a handler that starts many should batch them in one task.
 
-The packages render their DDL from embedded templates; the service ships it as its own numbered migration
-files, applied by its migrate step before the pods start.
-
-```go
-up, down, err := outbox.Migration(outbox.Options{})  // tables outbox and outbox_failed
-inUp, inDown, err := inbox.Migration(inbox.Options{}) // table processed_events
-```
-
-Write the four strings once into `migrations/postgres/NNNNNN_outbox.{up,down}.sql` and
-`NNNNNN_processed_events.{up,down}.sql`, with a small command such as inventory's `scripts/genmigrations`,
-and keep a test that compares the files with the rendered strings. Pass the same table names to
-`Migration` and to `New`. An applied migration file is never changed: when a new version of this module
-changes a template, the service adds a new migration for the difference.
-
-At start, `Outbox.Check` and `Inbox.Check` (with a timeout of about 10 s) fail when a table is missing; a pod
-should exit then rather than fail its first business transaction.
-
-### 2. The outbox, the publisher and the relay
-
-```go
-ob, err := outbox.New(db, outbox.Options{Service: "billz_order_service", Logger: log, Metrics: obMetrics})
-pub := ce.NewPublisher(ob, ce.Options{PartitionKeyExtension: "partitionkey",
-	MaxMessageBytes: producerConfig.Producer.MaxMessageBytes})
-pub.AddTopic("v2.order_service.sale.deleted") // Push refuses a topic that was not added
-```
-
-- `Options.Service` is required; the relay's lock key and session name derive from it. Keep `LockKey` and
-  `ApplicationName` fixed once in production: every pod of a table must share the lock, the pods of the
-  previous version during a deploy too.
-- The relay's sarama clients need `outbox.ProducerConfig(cfg)`: `acks=all`, idempotent, one request in
-  flight per broker. `outbox.NewProducer(client)` refuses a client without it.
-- Give the relay a pool of its own (2 connections, `application_name` = the session name), so a busy main
-  pool does not stall it. `outbox.Router` sends each topic through the producer of its choice (for example
-  a separate client for heavy topics).
-- A statement cache on the relay's connections (pgx, prepared statements through pgbouncer) is fine: each
-  round forces a custom plan for its read.
-
-Start-up and shutdown:
-
-```go
-relay, err := ob.Relay(relayDB, producer, outbox.RelayOptions{})
-relay.Start()
-go ob.ReportDurability(ctx, admin, pub.Topics(), 4) // once the topics are added; never fails
-
-// at shutdown, after the consumers and the background tasks, so that it sends what they wrote:
-err = relay.Close() // up to RelayOptions.CloseTimeout (5 s), then the producer and the clients
-```
-
-`Close` stops the round in progress before its next wave and commits what Kafka acknowledged. A send still
-stuck after `CloseTimeout` keeps its lock until it ends or the process exits; `Close` returns an error and
-the shutdown goes on.
-
-### 3. Consumers with the inbox
-
-```go
-in, err := inbox.New(db, inbox.Options{Service: "billz_order_service", DeadRetention: 14 * 24 * time.Hour,
-	Logger: log, Metrics: inMetrics})
-in.LimitTx(maxOpenConns / 2)   // InTx transactions open at once; keep the rest of the pool for other work
-in.LimitTxGroup("sales", 1)    // a group of short, frequent consumers that must not wait behind long ones
-
-consumer := inbox.NewConsumer(group, inbox.ConsumerOptions{Logger: log})
-consumer.Handle("v2.order_service.sale.delete", in.InTx("v2.order_service.sale.delete", begin, deleteSale,
-	inbox.DefaultRetry, inbox.InGroup("sales"), inbox.BeforeTx(readSaleStatus)))
-consumer.Handle("v2.order_service.report.build", in.Defer("v2.order_service.report.build", byCompany,
-	buildReport, inbox.RetryPolicy{}))
-<-consumer.Run(ctx) // closed once the first session is set up
-
-worker, err := in.Worker(inbox.WorkerOptions{HeartbeatDB: heartbeatDB})
-worker.Start(ctx) // runs deferred and replayed messages, and the retention
-```
-
-The consumer name is the first argument of `After`, `InTx` and `Defer`; inventory uses the topic. It is part
-of the row key: two deployments that share a database and consume one topic under one name deduplicate each
-other.
+## The inbox
 
 - **`InTx`.** `begin` (`inbox.TxStart`) begins the transaction on the service's database; the handler gets
   it as `inbox.Tx(ctx)`. The inbox swaps no pool: a statement on any other connection runs, and commits,
@@ -176,91 +476,40 @@ other.
   Its run can be cut at any moment (the lease, the shutdown) and then runs again on another pod, so it stops
   when its context ends, or writes its results only through `OnRow` or a transaction bound to that context.
   The heartbeats need a pool of their own (`WorkerOptions.HeartbeatDB`, 2 connections).
+- The consumer name is part of the row key: two deployments that share a database and consume one topic
+  under one name deduplicate each other. Give them other names, or other tables.
 
-### 4. Work after the commit
+## Common mistakes
 
-A handler often starts work that must not run inside its transaction: a sync to another store, a slow
-answer, a cache refresh. Inventory learned three bugs here; the rules below avoid them.
+From inventory's DEV-17528 and its runbooks.
 
-```go
-// in the handler
-items := slices.Clone(req.Items) // 1. take what the task needs now
-start := func() {
-	tasks.Go(func() { // the service's executor, one that Drain waits for
-		ctx := inbox.TaskContext(processCtx, ctx) // 2. the message's values, the process's end
-		syncItems(ctx, items)
-	})
-}
-if !inbox.AfterCommit(ctx, start) { // 3. after the commit, never after a rollback
-	start() // not in an InTx message: start now
-}
-```
-
-- **Take the data before scheduling.** The task runs after the handler returned; a handler that changes or
-  clears what it passed (a slice, a struct behind a pointer) sends the task the changed data. Copy it, or
-  encode the event, before `AfterCommit`.
-- **Use `inbox.TaskContext(process, msg)`, not the message's context.** The worker cancels a message's
-  context as soon as the handler returns, so a task on it fails with `context canceled`. TaskContext keeps
-  the message's values (trace, company, logger fields) without its transaction, row writes and cause slot
-  (`inbox.Detach`), and takes `Done`, `Err` and the deadline from `process`. `context.WithoutCancel` is not
-  enough: nothing would end the task at shutdown.
-- **Tasks are fire-and-forget.** A task lost with its pod or cut at shutdown is not run again. Whatever must
-  not be lost goes through `PushTx` in the message's transaction (an event a consumer acts on), not in a
-  task.
-- **Failure answers go through the inbox.** An answer may wait for a task (a delayed success answer, after
-  the syncs get a head start), but a failure answer, and the "not saved" answer that replaces a success
-  whose work rolled back, are written with `OnRow` / `OnFailedRow` so they commit with the row.
-- **Drain, then cancel, at shutdown.** After the consumers stop, wait for the running tasks for a budget
-  (inventory: 8 s), then cancel `process` so the tasks left stop before the relay closes and the pools
-  close. Set `process` to the root context the shutdown cancels.
-
-Inventory's `helper.Background` and `TaskExecutor.Submit` are this pattern on its own executor.
-
-### 5. Shutdown order
-
-| # | step | inventory's budget |
+| mistake | why it breaks | what to do |
 |---|---|---|
-| 0 | HTTP drain delay: keep serving while the load balancer takes the pod out | 5 s |
-| 1 | HTTP server | 10 s |
-| 2 | `Consumer.Stop` and `Worker.Stop` together: no new message, the running ones finish and are recorded and marked, the session commits, the pod leaves the group | 20 s |
-| 3 | drain the post-commit tasks, the root context still alive | 8 s |
-| 4 | cancel the root context: ends the tasks left | |
-| 5 | `Relay.Close`, then the producers and clients | 6 s |
+| Data captured after scheduling | The task runs after the handler returned and reads the variable then: inventory's new stocktakings reached Elastic with no items because the handler set `request.Items = nil` for its answer. | Copy what the task needs into variables of its own before `AfterCommit` (step 5). |
+| A failure answer sent from a task | A task never runs after a rollback and is lost with its pod, so the requester waits for an answer that never comes. | Write failure answers with `inbox.OnRow` / `OnFailedRow`: they commit with the row, also when the work rolls back. |
+| An HTTP write in a retried handler | A retry runs the whole handler again; the rollback undoes the database, not the other service's write, which happens twice. | Retry only handlers whose calls read; a handler that calls a writing service loses its retry policy, or sends an event through `PushTx` instead. |
+| A sleep inside a transaction | It holds a connection, its row locks and an `InTx` slot, and the tasks it waits for start only after the commit anyway. | Wait in a task: `AfterCommit` and a timer on the task's context. |
+| A big record pushed in the transaction | Over `MaxMessageBytes`, `PushTx` refuses it (`ce.IsLasting`) and the handler fails: inventory's 1.8 MB `measurement_value.updated` of a big acceptance. | Split it into portions below the limit (inventory: 800 KiB), each a record of its own. |
+| The same `ce_id` for portions | Consumers deduplicate on `ce_id`: one that keys on it alone drops every portion after the first. | A new id for every event and every portion (`uuid.NewString()`); a response may reuse its request's id. |
+| An edited applied migration | migrate applies a version once: an edited file never runs where it was applied, and new databases differ from production. | Add a new migration with the difference ([Upgrading](#upgrading)). |
 
-The sum plus overruns must fit `terminationGracePeriodSeconds`. A message still running at the end of
-step 2 is cut by the cancel and runs again after the restart.
+## Upgrading
 
-### 6. Metrics and alerts
+- A version whose release notes change a template (a column, an index) needs a **new** migration in every
+  service; the applied files stay as they are. The command refuses the directory, because the tables exist.
+- Render the new DDL into a scratch directory and compare it with the applied file:
 
-`outboxprom.New(reg, namespace)` and `inboxprom.New(reg, namespace)` register the series with the
-service's namespace (inventory: `billz_inventory_service_v2`); pass them as `Options.Metrics`.
+  ```
+  go run github.com/billz-2/packages/delivery/cmd/migrations@v0.3.0 -dir "$(mktemp -d)" -dry-run
+  ```
 
-| metric | |
-|---|---|
-| `<ns>_outbox_sent_total{topic}` | records Kafka acknowledged |
-| `<ns>_outbox_send_failures_total{topic}` | failed sends; each is tried again, or set aside |
-| `<ns>_outbox_set_aside_total{topic}` | records moved to `outbox_failed` |
-| `<ns>_outbox_oldest_row_age_seconds` | age of the oldest row, 0 when empty, read by every relay every 15 s |
-| `<ns>_outbox_kafka_weak_topics` | published topics on which `acks=all` can still lose a record, or that could not be described; -1 when the check did not run |
-| `<ns>_inbox_messages_total{consumer,result}` | `done`, `duplicate`, `retry`, `dead`, `skipped`, `queued` |
-| `<ns>_inbox_tx_duration_seconds{consumer,group}` | an `InTx` attempt's transaction |
-| `<ns>_inbox_tx_slot_wait_seconds{consumer,group}` | the wait for an `InTx` slot of its group (`LimitTx`, `LimitTxGroup`) |
-| `<ns>_inbox_dead_rows` | dead rows kept, read every 60 s |
-| `<ns>_inbox_queued_oldest_age_seconds{consumer}` | the oldest queued message of a deferred consumer |
+- Write the difference by hand as the next migration (`migrate create -ext sql -dir migrations/postgres -seq
+  -digits 6 outbox_v0_3`): `ALTER TABLE … ADD COLUMN IF NOT EXISTS`, `CREATE INDEX CONCURRENTLY IF NOT
+  EXISTS` (in a file of its own: it cannot run in a transaction), and a down migration that undoes it.
+- A service with renamed tables passes the same `-outbox-table`, `-failed-table`, `-inbox-table`.
+- A service that wrote its files by hand before the command (inventory's 000190 and 000191) keeps them.
 
-```
-max(<ns>_outbox_oldest_row_age_seconds) > 60     for 2m   warning
-max(<ns>_outbox_oldest_row_age_seconds) > 300    for 1m   page
-absent(<ns>_outbox_oldest_row_age_seconds)       for 5m   page      # no relay runs
-sum by (topic) (increase(<ns>_outbox_set_aside_total[10m])) > 0     page
-sum by (topic) (increase(<ns>_outbox_send_failures_total[5m])) > 0  warning
-<ns>_outbox_kafka_weak_topics != 0               for 10m  warning   # staging and prod
-increase(<ns>_inbox_messages_total{result="dead"}[15m]) > 0         warning
-increase(<ns>_inbox_messages_total{result="skipped"}[15m]) > 0      page
-<ns>_inbox_queued_oldest_age_seconds > 900                          warning
-```
-
-### 7. Kafka durability
+## Kafka durability
 
 The outbox deletes a row once Kafka acknowledged it, so the topic must keep what it acknowledged:
 
@@ -278,107 +527,18 @@ The outbox deletes a row once Kafka acknowledged it, so the topic must keep what
 - With 2 of 3 replicas down the brokers refuse writes (`NOT_ENOUGH_REPLICAS`): the rows wait and go out in
   order once the replicas are back; nothing is lost or set aside.
 
-## Example: an order_service-style wiring
-
-```go
-func run(ctx context.Context, cfg Config, log outbox.Logger) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	db, _ := sql.Open("postgres", cfg.DSN)               // the main pool
-	relayDB := openPool(cfg.DSN, "order-outbox-relay", 2) // pools of their own
-	heartbeatDB := openPool(cfg.DSN, "order-inbox-heartbeat", 2)
-
-	obMetrics, _ := outboxprom.New(prometheus.DefaultRegisterer, "billz_order_service")
-	inMetrics, _ := inboxprom.New(prometheus.DefaultRegisterer, "billz_order_service")
-	ob, _ := outbox.New(db, outbox.Options{Service: "billz_order_service", Logger: log, Metrics: obMetrics})
-	in, _ := inbox.New(db, inbox.Options{Service: "billz_order_service", DeadRetention: 14 * 24 * time.Hour,
-		Logger: log, Metrics: inMetrics})
-	if err := errors.Join(check(ctx, ob.Check), check(ctx, in.Check)); err != nil {
-		return err // the migrations are not applied
-	}
-
-	pc := sarama.NewConfig()
-	outbox.ProducerConfig(pc)
-	client, _ := sarama.NewClient(cfg.Brokers, pc)
-	producer, _ := outbox.NewProducer(client)
-	pub := ce.NewPublisher(ob, ce.Options{PartitionKeyExtension: "partitionkey",
-		MaxMessageBytes: pc.Producer.MaxMessageBytes})
-	pub.AddTopic("v2.order_service.sale.deleted")
-	pub.AddTopic("v2.order_service.payment.created")
-
-	relay, _ := ob.Relay(relayDB, producer, outbox.RelayOptions{})
-	relay.Start()
-
-	// the service's helper.Background: after the commit, ended by the root context
-	afterCommit := func(msg context.Context, task func(ctx context.Context)) {
-		taskCtx := inbox.TaskContext(ctx, msg)
-		start := func() { tasks.Go(func() { task(taskCtx) }) }
-		if !inbox.AfterCommit(msg, start) {
-			start()
-		}
-	}
-
-	in.LimitTx(cfg.MaxOpenConns / 2)
-	begin := func(ctx context.Context) (*sql.Tx, func(), error) {
-		tx, err := db.BeginTx(ctx, nil)
-		return tx, nil, err
-	}
-	deleteSale := func(ctx context.Context, m *inbox.Message) error {
-		tx, _ := inbox.Tx(ctx)
-		req, err := decodeSaleDelete(m.Value)
-		if err != nil {
-			inbox.OnRow(ctx, answer(pub, m, "v2.order_service.sale.delete.failed", err))
-			return nil // done with its failure answer
-		}
-		if err = sales.Delete(ctx, tx, req.SaleID); inbox.Transient(err) {
-			return err // rolled back, runs again
-		} else if err != nil {
-			inbox.OnRow(ctx, answer(pub, m, "v2.order_service.sale.delete.failed", err))
-			return inbox.Abort(err) // nothing of it commits
-		}
-		e := saleDeletedEvent(req) // built now, from what the handler holds
-		if err = pub.PushTx(ctx, tx, "v2.order_service.sale.deleted", e, req.CompanyID); err != nil {
-			return err
-		}
-		afterCommit(ctx, func(ctx context.Context) { refreshSearch(ctx, req.SaleID) })
-		return nil
-	}
-
-	group, _ := sarama.NewConsumerGroup(cfg.Brokers, cfg.GroupID, sarama.NewConfig())
-	consumer := inbox.NewConsumer(group, inbox.ConsumerOptions{Logger: log})
-	consumer.Handle("v2.order_service.sale.delete",
-		in.InTx("v2.order_service.sale.delete", begin, deleteSale, inbox.DefaultRetry))
-	worker, _ := in.Worker(inbox.WorkerOptions{HeartbeatDB: heartbeatDB})
-	worker.Start(ctx)
-	<-consumer.Run(ctx)
-	go ob.ReportDurability(ctx, admin(cfg), pub.Topics(), 4)
-
-	<-stopSignal()
-	stopCtx, stop := context.WithTimeout(context.Background(), 20*time.Second)
-	_ = errors.Join(consumer.Stop(stopCtx), worker.Stop(stopCtx))
-	stop()
-	tasks.Drain(8 * time.Second)
-	cancel() // ends the tasks the drain left
-	return errors.Join(relay.Close(), producer.Close(), client.Close())
-}
-```
-
-The helpers are the service's own: `openPool` opens a pool with a size and an `application_name`, `check`
-runs a check with a 10 s timeout, `answer` builds the response event and returns the func `OnRow` takes (it
-writes the event with `pub.PushTx(ctx, tx, …)`), and `tasks` is an executor whose `Drain` waits for its
-running tasks.
-
 ## Versioning
 
 - A nested module: tags are `delivery/vX.Y.Z` on the `billz-2/packages` repository (`git tag -a
-  delivery/v0.1.0 -m "delivery/v0.1.0: outbox and inbox"`), separate from the root's `vX.Y.Z`. A service
-  requires `github.com/billz-2/packages/delivery vX.Y.Z`; the root module does not include this directory.
+  delivery/v0.2.0 -m "…"`), separate from the root's `vX.Y.Z`. A service requires
+  `github.com/billz-2/packages/delivery vX.Y.Z`; the root module does not include this directory. Run
+  `cmd/migrations` at the version of the service's `go.mod`.
 - Its dependencies are kept at the lowest versions that work, those of the root module and of inventory, so
   that taking it upgrades nothing in a service that already uses the root module. Raise one only when the
   code needs it, and say so in the release.
 - v0: the API may still change between minor versions; a change of an exported name, a default, a table's
   DDL or a metric's name is listed in the tag message. A template change also needs a new migration in
-  every service (see Migrations).
+  every service (see [Upgrading](#upgrading)).
 - The relay's lock key and session name, and the inbox's row key, are part of the contract between versions:
   pods of two versions run side by side during a deploy.
+- v0.2.0 adds `tasks`, `tasks/tasksprom`, `shutdown` and `cmd/migrations`; v0.1.0 code builds unchanged.
