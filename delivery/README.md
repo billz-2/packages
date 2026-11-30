@@ -24,8 +24,9 @@ runbook of a service in production.
 ## Quick start: 7 steps
 
 Follow the steps in order. The code of steps 3–6 is copied from `example_test.go`, the whole wiring of an
-order_service-style service in one function, which `go vet` and `go test` compile (`readme_test.go` checks
-that every Go snippet here is in an example). `// …` marks code left out.
+order_service-style service in one function, which `go vet` and `go test` compile; `readme_test.go` fails
+when a Go snippet here is not in an `example_test.go` of the module (the logger adapter below, which imports
+the root module, is compiled apart). `// …` marks code left out.
 
 ### 1. `go get`
 
@@ -44,6 +45,8 @@ From the service's repository root, with the same version as in `go.mod`:
 ```
 go run github.com/billz-2/packages/delivery/cmd/migrations@v0.2.0 -dir migrations/postgres
 ```
+
+In a directory whose last migration is `000041_…`, it prints:
 
 ```
 wrote migrations/postgres/000042_outbox.up.sql
@@ -127,8 +130,8 @@ Both are in `example_test.go`.
 - A statement cache on the relay's connections (pgx, prepared statements through pgbouncer) is fine: each
   round forces a custom plan for its read.
 - `PushTx(ctx, tx, topic, event, key)` writes a record in the business transaction; `Push` writes at once on
-  the outbox's pool. `ce.IsLasting(err)` is a refusal that writing again will not fix (an unknown topic, a
-  record over `MaxMessageBytes`).
+  the outbox's pool. `ce.IsLasting(err)` is a refusal that writing again will not fix (a topic that was not
+  added, an event that does not encode, a record over `MaxMessageBytes`).
 
 ### 4. The inbox and the consumers
 
@@ -343,8 +346,8 @@ increase(<ns>_background_tasks_abandoned_total{reason="panic"}[15m]) > 0   warni
 ## Logger
 
 Every package takes a slog-shaped `Logger`: `Info`, `Warn`, `Error` with key-value pairs (`shutdown` needs
-`Info` and `Error` only). **`*slog.Logger` satisfies them as it is**; `example_test.go` asserts it. A nil
-`Logger` is `slog.Default()`.
+`Info` and `Error` only). **`*slog.Logger` satisfies them as it is**; `example_test.go` asserts it. Without
+one, the outbox, the inbox, the consumer and the runner log to `slog.Default()`.
 
 For `github.com/billz-2/packages/pkg/logger`, copy this adapter into the service (for example
 `pkg/logadapter/logadapter.go`). The module does not ship it: it would make the module require the root
