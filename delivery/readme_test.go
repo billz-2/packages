@@ -3,6 +3,7 @@ package delivery_test
 import (
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -48,6 +49,40 @@ func TestREADME_SnippetsAreCompiledExamples(t *testing.T) {
 				strings.Join(part, "\n"))
 		}
 	}
+}
+
+// tagged is a snippet marked for the program that the README's steps make: its imports, its declarations
+// (file) and the body of run, in that order.
+var tagged = regexp.MustCompile("(?s)<!-- readme_test: (imports|file|run) -->\\s*```go\\n(.*?)```")
+
+// TestREADME_TheStepsCompileInTheirOrder builds the README's snippets of steps 3–6 as one program, so that a
+// name used before the step that declares it, or a method the steps' Logger does not have, fails here.
+func TestREADME_TheStepsCompileInTheirOrder(t *testing.T) {
+	readme, err := os.ReadFile("README.md")
+	require.NoError(t, err)
+
+	var imports, decls, body strings.Builder
+	for _, m := range tagged.FindAllStringSubmatch(string(readme), -1) {
+		switch m[1] {
+		case "imports":
+			imports.WriteString(m[2])
+		case "file":
+			decls.WriteString(m[2] + "\n")
+		case "run":
+			body.WriteString(m[2] + "\n")
+		}
+	}
+	require.NotZero(t, imports.Len(), "the README tags its imports")
+	require.GreaterOrEqual(t, strings.Count(body.String(), "\n"), 100, "the README tags the steps of run")
+
+	program := "package readme\n\n" + imports.String() + "\n" + decls.String() +
+		"\nfunc run(cfg Config, log Logger) error {\n" + body.String() + "}\n"
+	path := filepath.Join(t.TempDir(), "readme.go")
+	require.NoError(t, os.WriteFile(path, []byte(program), 0o600))
+
+	// the module's directory, so that the program builds against this module's packages
+	out, err := exec.Command("go", "vet", path).CombinedOutput()
+	require.NoError(t, err, "the README's steps do not compile in their order:\n%s", out)
 }
 
 // lines are the lines of code without their indentation, blank lines left out.

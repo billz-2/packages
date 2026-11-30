@@ -24,9 +24,10 @@ runbook of a service in production.
 ## Quick start: 7 steps
 
 Follow the steps in order. The code of steps 3–6 is copied from `example_test.go`, the whole wiring of an
-order_service-style service in one function, which `go vet` and `go test` compile; `readme_test.go` fails
-when a Go snippet here is not in an `example_test.go` of the module (the logger adapter below, which imports
-the root module, is compiled apart). `// …` marks code left out.
+order_service-style service in one function, which `go vet` and `go test` compile. `readme_test.go` fails
+when a Go snippet here is not in an `example_test.go` of the module, and compiles the snippets of steps 3–6,
+in their order, as one program (the logger adapter below, which imports the root module, is compiled
+apart). `// …` marks code left out.
 
 ### 1. `go get`
 
@@ -63,22 +64,128 @@ Pass the same table names to outbox.New(db, outbox.Options{Table: "outbox", Fail
   `inbox.New`); `-only outbox` or `-only inbox` writes one side; `-dry-run` prints the files and writes
   nothing.
 - It never overwrites a file. It refuses, with exit code 1, a directory that does not exist and a directory
-  whose `*.up.sql` already creates one of the tables (`CREATE TABLE`, quoted or not, `IF NOT EXISTS` or not).
-  After an upgrade, see [Upgrading](#upgrading).
+  whose `*.up.sql` already creates one of the tables (`CREATE TABLE`, quoted or not, qualified or not,
+  `IF NOT EXISTS` or not; commented-out DDL does not count). After an upgrade, see [Upgrading](#upgrading).
+- It reads `CREATE TABLE` only: a table dropped since, or created by `ALTER TABLE … RENAME TO`, is not seen as
+  gone or there. If the tables are really absent, `-skip-table-check` writes the files anyway (still never
+  over an existing file).
+- In a repository that vendors its modules (`GOFLAGS=-mod=vendor`, or a `vendor/` directory), `go run …@v`
+  fails with "cannot query module due to -mod=vendor": run it as
+  `GOFLAGS=-mod=mod go run github.com/billz-2/packages/delivery/cmd/migrations@v0.2.0 -dir migrations/postgres`.
 
 ### 3. The outbox, the publisher and the relay
 
+Steps 3–6 are, in this order, the body of `func run(cfg Config, log Logger) error`; `main` calls it with the
+service's config and logger. The imports and the helpers it uses come first (`readme_test.go` compiles them
+with the steps as one program):
+
+<!-- readme_test: imports -->
+```go
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	// …
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"slices"
+	"syscall"
+	"time"
+
+	"github.com/IBM/sarama"
+	cloudevents "github.com/cloudevents/sdk-go/v2"
+	"github.com/google/uuid"
+	_ "github.com/lib/pq"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/billz-2/packages/delivery/inbox"
+	"github.com/billz-2/packages/delivery/inbox/inboxprom"
+	"github.com/billz-2/packages/delivery/outbox"
+	"github.com/billz-2/packages/delivery/outbox/ce"
+	"github.com/billz-2/packages/delivery/outbox/outboxprom"
+	"github.com/billz-2/packages/delivery/shutdown"
+	"github.com/billz-2/packages/delivery/tasks"
+	"github.com/billz-2/packages/delivery/tasks/tasksprom"
+)
+```
+
+<!-- readme_test: file -->
+```go
+// Logger is what the steps pass as log: *slog.Logger, or the adapter of the README's Logger section.
+type Logger interface {
+	Info(msg string, args ...any)
+	Warn(msg string, args ...any)
+	Error(msg string, args ...any)
+}
+
+type Config struct {
+	DSN          string // a URL (postgres://…) or key=value pairs
+	MaxOpenConns int
+	Brokers      []string
+	GroupID      string
+	HTTPAddr     string
+}
+
+const service = "billz_order_service"
+// …
+// openPool opens a pool of size connections whose sessions are named in pg_stat_activity.
+func openPool(dsn, name string, size int) (*sql.DB, error) {
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		q := u.Query()
+		q.Set("application_name", name)
+		u.RawQuery = q.Encode()
+		dsn = u.String()
+	} else {
+		dsn += " application_name=" + name
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(size)
+	db.SetMaxIdleConns(size)
+
+	return db, nil
+}
+
+// check fails when a table is missing: a pod should exit then rather than fail its first transaction.
+func check(ctx context.Context, f func(ctx context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	return f(ctx)
+}
+```
+
+The first part of `run`: the process context, the signals, the pools, the outbox, the publisher and the
+relay.
+
+<!-- readme_test: run -->
 ```go
 // The process context: the shutdown cancels it after the drain of the tasks, not at SIGTERM.
 process, cancel := context.WithCancel(context.Background())
 defer cancel()
+// Subscribed first: a SIGTERM during the start still gets the ordered shutdown.
+stop, unsubscribe := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+defer unsubscribe()
 
 db, err := openPool(cfg.DSN, "order-service", cfg.MaxOpenConns) // the main pool
-// …
+if err != nil {
+	return err
+}
 relayDB, err := openPool(cfg.DSN, "order-outbox-relay", 2) // pools of their own
-// …
+if err != nil {
+	return err
+}
 heartbeatDB, err := openPool(cfg.DSN, "order-inbox-heartbeat", 2)
-// …
+if err != nil {
+	return err
+}
+
+// The outbox, the publisher and the relay
 obMetrics, err := outboxprom.New(prometheus.DefaultRegisterer, service)
 if err != nil {
 	return err
@@ -118,9 +225,6 @@ if err != nil {
 go ob.ReportDurability(process, admin, pub.Topics(), 4) // logs and counts the weak topics; never fails
 ```
 
-`openPool` opens a pool with a size and an `application_name`; `check` runs a check with a 10 s timeout.
-Both are in `example_test.go`.
-
 - `Options.Service` is required: the relay's lock key and session name derive from it. Keep `LockKey` and
   `ApplicationName` fixed once in production: every pod of a table must share the lock, the pods of the
   previous version during a deploy too.
@@ -132,10 +236,24 @@ Both are in `example_test.go`.
 - `PushTx(ctx, tx, topic, event, key)` writes a record in the business transaction; `Push` writes at once on
   the outbox's pool. `ce.IsLasting(err)` is a refusal that writing again will not fix (a topic that was not
   added, an event that does not encode, a record over `MaxMessageBytes`).
+- Set the brokers' `Version` on the sarama configs (the producer's, the consumer group's, the admin's) as
+  the service does today; the example keeps sarama's defaults.
 
 ### 4. The inbox and the consumers
 
+The handlers start post-commit tasks, so the runner of step 5 comes first. Then the inbox, the consumer
+and the worker:
+
+<!-- readme_test: run -->
 ```go
+// The post-commit tasks, before the handlers that start them
+taskMetrics, err := tasksprom.New(prometheus.DefaultRegisterer, service)
+if err != nil {
+	return err
+}
+runner := tasks.New(process, tasks.WithLogger(log), tasks.WithMetrics(taskMetrics))
+
+// The inbox and the consumers
 inMetrics, err := inboxprom.New(prometheus.DefaultRegisterer, service)
 if err != nil {
 	return err
@@ -169,12 +287,29 @@ if err != nil {
 	return err
 }
 worker.Start(process) // runs deferred and replayed messages, and the retention
-<-consumer.Run(process)
+select {
+case <-consumer.Run(process): // closed once the first session is set up
+case <-stop.Done(): // a SIGTERM before it: the shutdown below runs all the same
+}
 ```
 
-The handler runs in the message's transaction (`InTx`):
+The handler runs in the message's transaction (`InTx`). It and its helpers are declared next to `run`:
 
+<!-- readme_test: file -->
 ```go
+type saleDelete struct {
+	SaleID    string   `json:"sale_id"`
+	CompanyID string   `json:"company_id"`
+	ItemIDs   []string `json:"item_ids"`
+}
+
+type saleHandlers struct {
+	pub    *ce.Publisher
+	runner *tasks.Runner
+}
+
+// delete runs in the message's transaction: the claim of the inbox row, the delete, its event and its
+// answer commit together or not at all.
 func (h *saleHandlers) delete(ctx context.Context, m *inbox.Message) error {
 	tx, _ := inbox.Tx(ctx)
 	var req saleDelete
@@ -197,29 +332,45 @@ func (h *saleHandlers) delete(ctx context.Context, m *inbox.Message) error {
 	if err = h.pub.PushTx(ctx, tx, "v2.order_service.sale.deleted", deleted, req.CompanyID); err != nil {
 		return err
 	}
-	// …
+
+	saleID, items := req.SaleID, slices.Clone(req.ItemIDs) // take the data now: the task runs after the commit
+	h.runner.AfterCommit(ctx, func(ctx context.Context) {
+		refreshSearch(ctx, saleID, items) // after the commit, never after a rollback
+	})
+
 	return nil
 }
+
+// answer is the failure answer, written with the inbox row so that it commits with it.
+func (h *saleHandlers) answer(m *inbox.Message, topic string, cause error) func(context.Context, *sql.Tx) error {
+	return func(ctx context.Context, tx *sql.Tx) error {
+		return h.pub.PushTx(ctx, tx, topic, event("sale.delete.failed", map[string]string{
+			"request_id": m.ID, "error": cause.Error(),
+		}), "")
+	}
+}
+
+func event(kind string, data any) cloudevents.Event {
+	e := cloudevents.NewEvent()
+	e.SetID(uuid.NewString()) // a new id for every event, every portion of a split one too
+	e.SetSource(service)
+	e.SetType(kind)
+	_ = e.SetData(cloudevents.ApplicationJSON, data)
+
+	return e
+}
+
+func refreshSearch(context.Context, string, []string) {}
 ```
 
-`answer` returns the func that `OnRow` takes: it writes the answer event with `pub.PushTx(ctx, tx, …)`, so
-that the answer commits with the inbox row. The consumer name is the first argument of `After`, `InTx` and
-`Defer`; inventory uses the topic. See [The inbox](#the-inbox) for the handler modes, failures, retries and
-dead letters.
+`refreshSearch` stands for the service's own post-commit work. The consumer name is the first argument of
+`After`, `InTx` and `Defer`; inventory uses the topic. Set the consumer group's `Version` and
+`Consumer.Offsets.Initial` as the service needs. See [The inbox](#the-inbox) for the handler modes,
+failures, retries and dead letters.
 
 ### 5. Post-commit tasks with `tasks.Runner`
 
-Create the runner before the handlers that start tasks:
-
-```go
-taskMetrics, err := tasksprom.New(prometheus.DefaultRegisterer, service)
-if err != nil {
-	return err
-}
-runner := tasks.New(process, tasks.WithLogger(log), tasks.WithMetrics(taskMetrics))
-```
-
-In the handler, after its writes:
+Step 4 created the runner (`tasks.New(process, …)`) and the handler starts its task after its writes:
 
 ```go
 saleID, items := req.SaleID, slices.Clone(req.ItemIDs) // take the data now: the task runs after the commit
@@ -230,7 +381,7 @@ h.runner.AfterCommit(ctx, func(ctx context.Context) {
 
 - `AfterCommit(ctx, fn)` inside an `InTx` message starts fn on its own goroutine once the message committed,
   and never if it rolls back (a failed attempt, `Abort`, a refused commit). Outside one it starts fn now.
-  `Go(ctx, fn)` starts fn now, also inside a message.
+  `Go(ctx, fn)` starts fn now, also inside a message, before its commit.
 - fn gets `inbox.TaskContext(process, ctx)`: the message's values (trace, company, logger fields) without its
   transaction, row writes and cause slot, and the end of `process`. The worker cancels a message's context as
   soon as its handler returns; `process` ends at the shutdown.
@@ -268,9 +419,17 @@ req.Items = nil // the answer carries no items
 
 ### 6. The shutdown
 
+The end of `run`: the service's HTTP server, the wait for SIGTERM, and the steps in their order.
+
+<!-- readme_test: run -->
 ```go
-stop, unsubscribe := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-defer unsubscribe()
+// The service's HTTP server, then the shutdown in this order
+server := &http.Server{Addr: cfg.HTTPAddr, ReadHeaderTimeout: 10 * time.Second}
+go func() {
+	if serveErr := server.ListenAndServe(); !errors.Is(serveErr, http.ErrServerClosed) {
+		log.Error("the HTTP server stopped", "error", serveErr)
+	}
+}()
 <-stop.Done()
 
 steps := []shutdown.Step{
@@ -287,8 +446,10 @@ steps := []shutdown.Step{
 		return errors.Join(db.Close(), relayDB.Close(), heartbeatDB.Close())
 	}},
 }
-log.InfoContext(process, "shutting down", "worst_case", shutdown.Worst(steps...).String()) // < the grace period
+log.Info("shutting down", "worst_case", shutdown.Worst(steps...).String()) // < the grace period
 shutdown.Run(log, steps...)
+
+return nil
 ```
 
 | # | step | budget (inventory's) | why here |
@@ -304,7 +465,7 @@ shutdown.Run(log, steps...)
 - `shutdown.Run` gives each step a context that ends at its budget and goes on past a step still running
   200 ms (`Overrun`) after it. `shutdown.Worst(steps...)` is the longest it can take, 52.2 s for the steps
   above: keep it below `terminationGracePeriodSeconds` (inventory's is 60 s); a test of the service can pin
-  it.
+  it. A `Delay` of 0 (a drain delay off in config) is a step that does nothing.
 - Do not derive `process` from `signal.NotifyContext`: SIGTERM would cancel the tasks before the drain.
 - A message still running at the end of step 2 is cut by step 4 and runs again after the restart.
 - `ExampleRun` in `shutdown/example_test.go` runs this order with stand-ins.
@@ -391,8 +552,8 @@ func fields(args []any) []logger.Field {
 }
 ```
 
-Then `log := logadapter.New(logger.New(cfg.LogLevel, cfg.ServiceName))` and pass `log` wherever the steps
-above pass it.
+Then `main` calls `run(cfg, logadapter.New(logger.New(cfg.LogLevel, cfg.ServiceName)))`: the adapter is a
+`Logger` of step 3, like `*slog.Logger`.
 
 ## Guarantees and limits
 

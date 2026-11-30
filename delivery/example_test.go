@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"slices"
@@ -37,8 +38,15 @@ var (
 	_ shutdown.Logger = (*slog.Logger)(nil)
 )
 
+// Logger is what the steps pass as log: *slog.Logger, or the adapter of the README's Logger section.
+type Logger interface {
+	Info(msg string, args ...any)
+	Warn(msg string, args ...any)
+	Error(msg string, args ...any)
+}
+
 type Config struct {
-	DSN          string // postgres://…?sslmode=disable
+	DSN          string // a URL (postgres://…) or key=value pairs
 	MaxOpenConns int
 	Brokers      []string
 	GroupID      string
@@ -59,10 +67,13 @@ func Example() {
 	}
 }
 
-func run(cfg Config, log *slog.Logger) error {
+func run(cfg Config, log Logger) error {
 	// The process context: the shutdown cancels it after the drain of the tasks, not at SIGTERM.
 	process, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// Subscribed first: a SIGTERM during the start still gets the ordered shutdown.
+	stop, unsubscribe := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer unsubscribe()
 
 	db, err := openPool(cfg.DSN, "order-service", cfg.MaxOpenConns) // the main pool
 	if err != nil {
@@ -157,18 +168,18 @@ func run(cfg Config, log *slog.Logger) error {
 		return err
 	}
 	worker.Start(process) // runs deferred and replayed messages, and the retention
-	<-consumer.Run(process)
+	select {
+	case <-consumer.Run(process): // closed once the first session is set up
+	case <-stop.Done(): // a SIGTERM before it: the shutdown below runs all the same
+	}
 
+	// The service's HTTP server, then the shutdown in this order
 	server := &http.Server{Addr: cfg.HTTPAddr, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		if serveErr := server.ListenAndServe(); !errors.Is(serveErr, http.ErrServerClosed) {
-			log.ErrorContext(process, "the HTTP server stopped", "error", serveErr)
+			log.Error("the HTTP server stopped", "error", serveErr)
 		}
 	}()
-
-	// The shutdown, in this order
-	stop, unsubscribe := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer unsubscribe()
 	<-stop.Done()
 
 	steps := []shutdown.Step{
@@ -185,7 +196,7 @@ func run(cfg Config, log *slog.Logger) error {
 			return errors.Join(db.Close(), relayDB.Close(), heartbeatDB.Close())
 		}},
 	}
-	log.InfoContext(process, "shutting down", "worst_case", shutdown.Worst(steps...).String()) // < the grace period
+	log.Info("shutting down", "worst_case", shutdown.Worst(steps...).String()) // < the grace period
 	shutdown.Run(log, steps...)
 
 	return nil
@@ -193,7 +204,15 @@ func run(cfg Config, log *slog.Logger) error {
 
 // openPool opens a pool of size connections whose sessions are named in pg_stat_activity.
 func openPool(dsn, name string, size int) (*sql.DB, error) {
-	db, err := sql.Open("postgres", dsn+"&application_name="+name)
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		q := u.Query()
+		q.Set("application_name", name)
+		u.RawQuery = q.Encode()
+		dsn = u.String()
+	} else {
+		dsn += " application_name=" + name
+	}
+	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		return nil, err
 	}
