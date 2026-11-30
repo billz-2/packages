@@ -137,3 +137,18 @@ func TestDelay_LastsItsBudget(t *testing.T) {
 		t.Fatalf("the delay took %s, want its budget of 100ms", took)
 	}
 }
+
+func TestDelay_OfZeroOrLessIsNoWait(t *testing.T) {
+	for _, d := range []time.Duration{0, -time.Second} {
+		done := make(chan struct{})
+		go func() {
+			shutdown.Run(testLog, shutdown.Delay("http drain delay", d))
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatalf("a delay of %s blocks the shutdown", d)
+		}
+	}
+}

@@ -34,8 +34,13 @@ func Func(name string, f func()) Step {
 }
 
 // Delay is a step that lasts its whole budget, such as the wait after SIGTERM while the load balancer takes the
-// pod out: the HTTP server goes on serving meanwhile.
+// pod out: the HTTP server goes on serving meanwhile. A delay of 0 or less is a step that does nothing.
 func Delay(name string, d time.Duration) Step {
+	if d <= 0 {
+		// Run runs a step without a budget on a context that never ends
+		return Func(name, func() {})
+	}
+
 	return Step{Name: name, Budget: d, Run: func(ctx context.Context) error {
 		<-ctx.Done()
 
