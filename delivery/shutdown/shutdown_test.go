@@ -2,6 +2,7 @@ package shutdown_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"slices"
@@ -106,5 +107,33 @@ func TestDrainStep(t *testing.T) {
 	defer cancel()
 	if err := step.Run(ctx); err == nil {
 		t.Fatal("the step reports no task left while one runs")
+	}
+}
+
+func TestTogether_RunsTheStopsAtOnceAndJoinsTheirErrors(t *testing.T) {
+	failed := errors.New("failed")
+	slow := func(err error) func(context.Context) error {
+		return func(context.Context) error {
+			time.Sleep(100 * time.Millisecond)
+
+			return err
+		}
+	}
+
+	start := time.Now()
+	err := shutdown.Together(slow(nil), slow(failed), slow(nil))(context.Background())
+	if !errors.Is(err, failed) {
+		t.Fatalf("Together returned %v, want the failed stop's error", err)
+	}
+	if took := time.Since(start); took > 250*time.Millisecond {
+		t.Fatalf("Together took %s: the stops ran one after another", took)
+	}
+}
+
+func TestDelay_LastsItsBudget(t *testing.T) {
+	start := time.Now()
+	shutdown.Run(testLog, shutdown.Delay("http drain delay", 100*time.Millisecond))
+	if took := time.Since(start); took < 100*time.Millisecond || took > 100*time.Millisecond+shutdown.Overrun {
+		t.Fatalf("the delay took %s, want its budget of 100ms", took)
 	}
 }

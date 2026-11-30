@@ -2,7 +2,9 @@ package shutdown
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -29,6 +31,35 @@ func Func(name string, f func()) Step {
 
 		return nil
 	}}
+}
+
+// Delay is a step that lasts its whole budget, such as the wait after SIGTERM while the load balancer takes the
+// pod out: the HTTP server goes on serving meanwhile.
+func Delay(name string, d time.Duration) Step {
+	return Step{Name: name, Budget: d, Run: func(ctx context.Context) error {
+		<-ctx.Done()
+
+		return nil
+	}}
+}
+
+// Together runs the stops at once on the step's context and joins their errors, for parts that stop in
+// parallel within one budget, such as the consumers and the inbox worker.
+func Together(stops ...func(ctx context.Context) error) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		errs := make([]error, len(stops))
+		var wg sync.WaitGroup
+		for i, stop := range stops {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = stop(ctx)
+			}()
+		}
+		wg.Wait()
+
+		return errors.Join(errs...)
+	}
 }
 
 // Worst is the longest the steps can take: the pod's grace period must cover it.
