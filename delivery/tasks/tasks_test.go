@@ -214,21 +214,34 @@ func TestAfterCommit_OutsideATxMessageRunsAtOnce(t *testing.T) {
 	close(release)
 }
 
-func TestGo_InATxMessageRunsAtOnce(t *testing.T) {
+func TestGo_InATxMessageRunsBeforeTheCommit(t *testing.T) {
 	db, in := inboxDB(t)
 	runner := tasks.New(context.Background())
 
-	started := make(chan struct{})
+	// the task reads on another connection while the handler's transaction is still open
+	seen := make(chan int, 1)
+	duringHandler := -1
 	f := in.InTx("t", beginOn(db), func(ctx context.Context, _ *inbox.Message) error {
-		runner.Go(ctx, func(context.Context) { close(started) })
-		select {
-		case <-started:
-			return nil
-		case <-time.After(2 * time.Second):
-			return errors.New("test: the task waits for the commit")
+		tx, _ := inbox.Tx(ctx)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO effects VALUES ('handler')`); err != nil {
+			return err
 		}
+		runner.Go(ctx, func(context.Context) {
+			var n int
+			_ = db.QueryRow(`SELECT count(*) FROM effects`).Scan(&n)
+			seen <- n
+		})
+		select {
+		case duringHandler = <-seen:
+		case <-time.After(500 * time.Millisecond):
+		}
+
+		return nil
 	}, inbox.RetryPolicy{})
 	require.NoError(t, f(context.Background(), message("t", "id-1")))
+
+	assert.Equal(t, 0, duringHandler, "the task ran while the handler ran, before its row was committed")
+	require.Zero(t, runner.Drain(context.Background()))
 }
 
 // DEV-17528, the second class: the inbox worker ends a run's context as soon as its handler returns, so a task
@@ -403,6 +416,49 @@ func TestDrain_ThenNewTasksAreRefused(t *testing.T) {
 	}
 	assert.Equal(t, [4]int{0, 0, 3, 0}, metrics.get(), "started, panicked, refused, abandoned")
 	require.NotNil(t, log.find("error", "not started: the runner is drained"))
+}
+
+// blockingMetrics holds the first Started until released, as a task scheduled just when the drain begins.
+type blockingMetrics struct {
+	countingMetrics
+	once      sync.Once
+	inStarted chan struct{}
+	release   chan struct{}
+}
+
+func (m *blockingMetrics) Started() {
+	m.once.Do(func() {
+		close(m.inStarted)
+		<-m.release
+	})
+	m.countingMetrics.Started()
+}
+
+// A task that passed the drained check when Drain began is counted by Drain: none starts unseen after it.
+func TestDrain_WaitsForATaskBeingStarted(t *testing.T) {
+	metrics := &blockingMetrics{inStarted: make(chan struct{}), release: make(chan struct{})}
+	runner := tasks.New(context.Background(), tasks.WithLogger(&recordingLog{}), tasks.WithMetrics(metrics))
+
+	taskDone := make(chan struct{})
+	go runner.Go(context.Background(), func(context.Context) { <-taskDone })
+	<-metrics.inStarted
+
+	drained := make(chan int, 1)
+	go func() { drained <- runner.Drain(context.Background()) }()
+	select {
+	case left := <-drained:
+		t.Fatalf("Drain returned %d while a task was being started", left)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(metrics.release)
+	select {
+	case left := <-drained:
+		assert.Equal(t, 1, left, "the task started under the drain is counted as left")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Drain did not return")
+	}
+	close(taskDone)
 }
 
 func TestGo_RecoversAndLogsAPanic(t *testing.T) {
