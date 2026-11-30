@@ -110,10 +110,11 @@ type Metrics interface {
 	DeadRows(n int)
 	// QueuedOldestAge is the age of the oldest queued row of a consumer, 0 when it has none.
 	QueuedOldestAge(consumer string, seconds float64)
-	// TxDuration is how long the transaction of one InTx attempt lasted, from its begin to its end.
-	TxDuration(consumer string, seconds float64)
-	// TxSlotWait is how long an InTx message waited for a transaction slot (LimitTx).
-	TxSlotWait(consumer string, seconds float64)
+	// TxDuration is how long the transaction of one InTx attempt of a slot group lasted, from its begin to its
+	// end.
+	TxDuration(consumer, group string, seconds float64)
+	// TxSlotWait is how long an InTx message waited for a transaction slot of its group (LimitTxGroup).
+	TxSlotWait(consumer, group string, seconds float64)
 }
 
 const (
@@ -212,7 +213,8 @@ type Inbox struct {
 	mu            sync.RWMutex
 	registrations map[string]registration
 
-	txSlots chan struct{}
+	// the transaction slots of each group (LimitTxGroup)
+	txSlots map[string]chan struct{}
 }
 
 // registration is how the worker runs a consumer's queued rows: deferred messages and replayed dead letters.
@@ -353,8 +355,8 @@ func (in *Inbox) Check(ctx context.Context) error {
 
 type noMetrics struct{}
 
-func (noMetrics) Message(string, string)          {}
-func (noMetrics) DeadRows(int)                    {}
-func (noMetrics) QueuedOldestAge(string, float64) {}
-func (noMetrics) TxDuration(string, float64)      {}
-func (noMetrics) TxSlotWait(string, float64)      {}
+func (noMetrics) Message(string, string)             {}
+func (noMetrics) DeadRows(int)                       {}
+func (noMetrics) QueuedOldestAge(string, float64)    {}
+func (noMetrics) TxDuration(string, string, float64) {}
+func (noMetrics) TxSlotWait(string, string, float64) {}

@@ -31,9 +31,9 @@ billz_inventory_service_v2_inbox_messages_total{consumer="t",result="dead"} 1
 billz_inventory_service_v2_inbox_queued_oldest_age_seconds{consumer="t"} 30
 `)))
 
-	m.TxDuration("t", 0.3)
+	m.TxDuration("t", "shared", 0.3)
 	require.Equal(t, 1, testutil.CollectAndCount(m.txSeconds, "billz_inventory_service_v2_inbox_tx_duration_seconds"))
-	m.TxSlotWait("t", 0.1)
+	m.TxSlotWait("t", "shared", 0.1)
 	require.Equal(t, 1, testutil.CollectAndCount(m.txWait, "billz_inventory_service_v2_inbox_tx_slot_wait_seconds"))
 }
 

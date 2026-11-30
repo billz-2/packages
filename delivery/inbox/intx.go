@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -52,6 +53,57 @@ type commitError struct{ err error }
 func (e commitError) Error() string { return e.err.Error() }
 func (e commitError) Unwrap() error { return e.err }
 
+// SharedTxGroup holds the transaction slots of the InTx consumers that name no group of their own (InGroup).
+const SharedTxGroup = "shared"
+
+// TxOption configures an InTx consumer.
+type TxOption func(*txConfig)
+
+type txConfig struct {
+	group  string
+	before func(ctx context.Context, m *Message) context.Context
+}
+
+func txConfigOf(opts []TxOption) txConfig {
+	c := txConfig{group: SharedTxGroup}
+	for _, opt := range opts {
+		opt(&c)
+	}
+
+	return c
+}
+
+// InGroup takes the consumer's transaction slots from group (LimitTxGroup) instead of the shared ones, so that
+// it does not wait behind the long transactions of other consumers.
+func InGroup(group string) TxOption {
+	return func(c *txConfig) { c.group = group }
+}
+
+// BeforeTx runs fn before each attempt, a replay's included, waits for its slot and begins its transaction:
+// work such as an HTTP call that must hold neither. The handler gets the context fn returns. fn must not
+// leave a transaction or a connection open; a panic in it is a dead letter.
+func BeforeTx(fn func(ctx context.Context, m *Message) context.Context) TxOption {
+	return func(c *txConfig) { c.before = fn }
+}
+
+// before runs the BeforeTx step of c, if any. A panic in it is a permanent error, as one of the handler.
+func (in *Inbox) before(ctx context.Context, consumer string, m *Message, c txConfig) (_ context.Context,
+	err error,
+) {
+	if c.before == nil {
+		return ctx, nil
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			in.log.Error("inbox: the step before the transaction panicked", "consumer", consumer, "event_id", m.ID,
+				"panic", v, "stack", string(debug.Stack()))
+			err = Permanent(fmt.Errorf("panic: %v", v))
+		}
+	}()
+
+	return c.before(ctx, m), nil
+}
+
 // InTx runs h, its row writes and the message's done row in one transaction, begun by begin: all of it commits,
 // or none of it. h gets the transaction as Tx(ctx); its statements on it commit with the message. The row is
 // claimed before h runs, so a second delivery waits for the first one's commit and is then skipped, and a run
@@ -64,13 +116,14 @@ func (e commitError) Unwrap() error { return e.err }
 // statements aborted the transaction, or returns an Abort error, its work is rolled back and the message is
 // done with its failure writes, at once: another run would fail the same way.
 func (in *Inbox) InTx(consumer string, begin TxStart, h func(ctx context.Context, m *Message) error,
-	p RetryPolicy,
+	p RetryPolicy, opts ...TxOption,
 ) Func {
-	in.register(consumer, registration{run: in.inOwnTx(consumer, begin, h), policy: p})
+	c := txConfigOf(opts)
+	in.register(consumer, registration{run: in.inOwnTx(consumer, begin, h, opts...), policy: p})
 
 	return func(ctx context.Context, m *Message) error {
 		for attempt := 1; ; attempt++ {
-			writes, err := in.attemptInTx(ctx, consumer, begin, h, m, attempt)
+			writes, err := in.attemptInTx(ctx, consumer, c, begin, h, m, attempt)
 			var commitErr commitError
 			switch {
 			case err == nil:
@@ -91,10 +144,14 @@ func (in *Inbox) InTx(consumer string, begin TxStart, h func(ctx context.Context
 
 // attemptInTx returns no error once the message is committed or found done; a commitError when the transaction
 // could not be begun, claimed or committed; else the handler's error with the attempt's failure writes.
-func (in *Inbox) attemptInTx(ctx context.Context, consumer string, begin TxStart,
+func (in *Inbox) attemptInTx(ctx context.Context, consumer string, c txConfig, begin TxStart,
 	h func(ctx context.Context, m *Message) error, m *Message, attempt int,
 ) (*rowWrites, error) {
-	release, err := in.txSlot(ctx, consumer)
+	ctx, err := in.before(ctx, consumer, m, c)
+	if err != nil {
+		return &rowWrites{}, err
+	}
+	release, err := in.txSlot(ctx, consumer, c.group)
 	if err != nil {
 		return nil, commitError{err}
 	}
@@ -104,8 +161,8 @@ func (in *Inbox) attemptInTx(ctx context.Context, consumer string, begin TxStart
 
 		return nil, commitError{err}
 	}
-	mtx := &messageTx{in: in, tx: tx, end: end, release: release, consumer: consumer, eventID: m.ID,
-		start: time.Now()}
+	mtx := &messageTx{in: in, tx: tx, end: end, release: release, consumer: consumer, group: c.group,
+		eventID: m.ID, start: time.Now()}
 	defer mtx.close()
 
 	claimed, err := in.insert(ctx, tx, consumer, m, row{status: statusDone, attempts: attempt})
@@ -173,6 +230,7 @@ type messageTx struct {
 	end       func()
 	release   func()
 	consumer  string
+	group     string
 	eventID   string
 	start     time.Time
 	committed bool
@@ -194,7 +252,7 @@ func (t *messageTx) close() {
 	}
 	t.release()
 	took := time.Since(t.start)
-	t.in.metrics.TxDuration(t.consumer, took.Seconds())
+	t.in.metrics.TxDuration(t.consumer, t.group, took.Seconds())
 	if took > slowTx {
 		t.in.log.Warn("inbox: a message's transaction was long", "consumer", t.consumer, "event_id", t.eventID,
 			"took", took.String(), "committed", t.committed)
@@ -204,9 +262,16 @@ func (t *messageTx) close() {
 // inOwnTx is h for the worker, which runs a replayed dead letter: h's writes commit in a transaction of their
 // own, before the worker records the row.
 func (in *Inbox) inOwnTx(consumer string, begin TxStart, h func(ctx context.Context, m *Message) error,
+	opts ...TxOption,
 ) func(ctx context.Context, m *Message) error {
+	c := txConfigOf(opts)
+
 	return func(ctx context.Context, m *Message) error {
-		release, err := in.txSlot(ctx, consumer)
+		ctx, err := in.before(ctx, consumer, m, c)
+		if err != nil {
+			return err
+		}
+		release, err := in.txSlot(ctx, consumer, c.group)
 		if err != nil {
 			return err
 		}
@@ -242,24 +307,54 @@ func (in *Inbox) inOwnTx(consumer string, begin TxStart, h func(ctx context.Cont
 	}
 }
 
-// LimitTx lets at most n InTx transactions be open at once, n > 0; the others wait for a slot. Each holds a
-// connection of the pool its TxStart begins in for the whole handler, so n below that pool's size keeps
-// connections for the service's other work. It is set before the consumers run.
+// LimitTx lets at most n InTx transactions of the shared group be open at once, n > 0; the others wait for a
+// slot. Each holds a connection of the pool its TxStart begins in for the whole handler, so n below that pool's
+// size keeps connections for the service's other work. It is set before the consumers run.
 func (in *Inbox) LimitTx(n int) {
-	if n > 0 {
-		in.txSlots = make(chan struct{}, n)
+	in.LimitTxGroup(SharedTxGroup, n)
+}
+
+// LimitTxGroup is LimitTx for the consumers of group (InGroup); a group without a limit has none. The groups
+// add up: the connections their transactions hold are the sum of their limits.
+func (in *Inbox) LimitTxGroup(group string, n int) {
+	if n <= 0 {
+		return
 	}
-}
-
-// TxLimit is the number of transaction slots of LimitTx, 0 without a limit.
-func (in *Inbox) TxLimit() int {
-	return cap(in.txSlots)
-}
-
-// txSlot waits for a transaction slot of LimitTx, or until ctx or its stop signal ends: a revoked or stopped
-// message waits no more and is left unmarked. release frees the slot and may be called again.
-func (in *Inbox) txSlot(ctx context.Context, consumer string) (release func(), err error) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
 	if in.txSlots == nil {
+		in.txSlots = make(map[string]chan struct{})
+	}
+	in.txSlots[group] = make(chan struct{}, n)
+}
+
+// TxLimit is the number of transaction slots of the shared group, 0 without a limit.
+func (in *Inbox) TxLimit() int {
+	return in.TxGroupLimit(SharedTxGroup)
+}
+
+// TxGroupLimit is the number of transaction slots of group, 0 without a limit.
+func (in *Inbox) TxGroupLimit(group string) int {
+	return cap(in.slots(group))
+}
+
+// TxSlotsInUse is the number of open transactions that hold a slot of group.
+func (in *Inbox) TxSlotsInUse(group string) int {
+	return len(in.slots(group))
+}
+
+func (in *Inbox) slots(group string) chan struct{} {
+	in.mu.RLock()
+	defer in.mu.RUnlock()
+
+	return in.txSlots[group]
+}
+
+// txSlot waits for a transaction slot of group, or until ctx or its stop signal ends: a revoked or stopped
+// message waits no more and is left unmarked. release frees the slot and may be called again.
+func (in *Inbox) txSlot(ctx context.Context, consumer, group string) (release func(), err error) {
+	slots := in.slots(group)
+	if slots == nil {
 		return func() {}, nil
 	}
 	stop, _ := ctx.Value(stopKey{}).(<-chan struct{})
@@ -270,16 +365,16 @@ func (in *Inbox) txSlot(ctx context.Context, consumer string) (release func(), e
 	}
 	start := time.Now()
 	select {
-	case in.txSlots <- struct{}{}:
+	case slots <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-stop:
 		return nil, errStopped
 	}
-	in.metrics.TxSlotWait(consumer, time.Since(start).Seconds())
+	in.metrics.TxSlotWait(consumer, group, time.Since(start).Seconds())
 	var once sync.Once
 
-	return func() { once.Do(func() { <-in.txSlots }) }, nil
+	return func() { once.Do(func() { <-slots }) }, nil
 }
 
 type afterKey struct{}

@@ -248,18 +248,25 @@ func TestInTx_TheTxDurationEndsAtTheCommit(t *testing.T) {
 // holdSlot runs a message whose handler holds the only slot of LimitTx(1) until the returned release.
 func holdSlot(t *testing.T, env *testEnv, starts *txStarts) (release func()) {
 	t.Helper()
+
+	return holdGroupSlot(t, env, starts, "holder", SharedTxGroup)
+}
+
+// holdGroupSlot is holdSlot for a slot of group, by a message of consumer.
+func holdGroupSlot(t *testing.T, env *testEnv, starts *txStarts, consumer, group string) (release func()) {
+	t.Helper()
 	entered := make(chan struct{})
 	held := make(chan struct{})
 	releaseHeld := sync.OnceFunc(func() { close(held) })
 	t.Cleanup(releaseHeld) // a failed check must not leave the handler holding its transaction
-	f := env.in.InTx("holder", starts.begin, func(context.Context, *Message) error {
+	f := env.in.InTx(consumer, starts.begin, func(context.Context, *Message) error {
 		close(entered)
 		<-held
 
 		return nil
-	}, quickRetry)
+	}, quickRetry, InGroup(group))
 	done := make(chan error, 1)
-	go func() { done <- f(context.Background(), message("holder", "v")) }()
+	go func() { done <- f(context.Background(), message(consumer, "v")) }()
 	<-entered
 
 	return func() {
@@ -538,4 +545,79 @@ func TestInTx_TheHandlerGetsItsTransactionAsTxAndNothingElse(t *testing.T) {
 	require.NoError(t, f(context.Background(), message("id-2", "v")))
 	assert.Equal(t, []string{"committed on its own", "in the transaction", "on the pool"}, env.effects(t),
 		"the inbox swaps no pool: a statement on it is not part of the message")
+}
+
+func TestInTx_AGroupTakesSlotsOfItsOwn(t *testing.T) {
+	env := testDB(t)
+	env.in.LimitTx(1)
+	env.in.LimitTxGroup("sales", 1)
+	starts := &txStarts{db: env.db}
+	run := func(consumer, group, id string) (ran chan struct{}, done chan error) {
+		ran, done = make(chan struct{}, 1), make(chan error, 1)
+		f := env.in.InTx(consumer, starts.begin, func(ctx context.Context, m *Message) error {
+			ran <- struct{}{}
+
+			return effectInTx(ctx, m.ID)
+		}, quickRetry, InGroup(group))
+		go func() { done <- f(context.Background(), message(id, "v")) }()
+
+		return ran, done
+	}
+
+	releaseShared := holdSlot(t, env, starts)
+	_, done := run("sale", "sales", "sale-1")
+	require.NoError(t, <-done, "a sale does not wait for the shared slot")
+	releaseShared()
+
+	releaseSale := holdGroupSlot(t, env, starts, "sale holder", "sales")
+	assert.Equal(t, 1, env.in.TxSlotsInUse("sales"))
+	ran, done := run("sale", "sales", "sale-2")
+	select {
+	case <-ran:
+		t.Fatal("a second sale ran while the only sales slot was taken")
+	case <-time.After(200 * time.Millisecond):
+	}
+	assert.Zero(t, env.in.TxSlotsInUse(SharedTxGroup), "the waiting sale takes no shared slot")
+	_, sharedDone := run("other", SharedTxGroup, "other-1")
+	require.NoError(t, <-sharedDone, "the shared slot is free for the others")
+	releaseSale()
+	require.NoError(t, <-done)
+	assert.ElementsMatch(t, []string{"sale-1", "other-1", "sale-2"}, env.effects(t))
+	assert.Equal(t, 1, env.in.TxGroupLimit("sales"))
+	assert.Zero(t, env.in.TxGroupLimit("unknown"), "a group without a limit")
+}
+
+func TestInTx_BeforeTxRunsOutsideTheSlotAndTheTransactionOfEachAttempt(t *testing.T) {
+	env := testDB(t)
+	env.in.LimitTx(1)
+	starts := &txStarts{db: env.db}
+	type key struct{}
+	var befores, attempts atomic.Int32
+	before := BeforeTx(func(ctx context.Context, _ *Message) context.Context {
+		n := befores.Add(1)
+		assert.Zero(t, starts.open.Load(), "no transaction is open")
+		assert.Zero(t, env.in.TxSlotsInUse(SharedTxGroup), "no slot is held")
+
+		return context.WithValue(ctx, key{}, n)
+	})
+	h := func(ctx context.Context, m *Message) error {
+		attempt := attempts.Add(1)
+		assert.Equal(t, attempt, ctx.Value(key{}), "the handler gets the context of its attempt's step")
+		if attempt == 1 {
+			return errors.New("deadlock")
+		}
+
+		return effectInTx(ctx, m.ID)
+	}
+
+	require.NoError(t, env.in.InTx("t", starts.begin, h, quickRetry, before)(context.Background(),
+		message("id-1", "v")))
+	assert.Equal(t, int32(2), befores.Load(), "the step runs again with the attempt")
+	assert.Equal(t, []string{"id-1"}, env.effects(t))
+
+	panicking := BeforeTx(func(context.Context, *Message) context.Context { panic("boom") })
+	require.NoError(t, env.in.InTx("p", starts.begin, h, quickRetry, panicking)(context.Background(),
+		message("id-2", "v")))
+	assert.Equal(t, 1, env.count(t, "consumer = 'p' AND status = 2"), "a panic of the step is a dead letter")
+	assert.Equal(t, starts.begun.Load(), starts.ended.Load())
 }

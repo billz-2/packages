@@ -411,7 +411,7 @@ type countingMetrics struct {
 	waits    []float64
 }
 
-func (m *countingMetrics) TxDuration(consumer string, seconds float64) {
+func (m *countingMetrics) TxDuration(consumer, _ string, seconds float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.txs == nil {
@@ -421,7 +421,7 @@ func (m *countingMetrics) TxDuration(consumer string, seconds float64) {
 	m.txTook = append(m.txTook, seconds)
 }
 
-func (m *countingMetrics) TxSlotWait(_ string, seconds float64) {
+func (m *countingMetrics) TxSlotWait(_, _ string, seconds float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.waits = append(m.waits, seconds)

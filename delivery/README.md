@@ -126,11 +126,12 @@ the shutdown goes on.
 ```go
 in, err := inbox.New(db, inbox.Options{Service: "billz_order_service", DeadRetention: 14 * 24 * time.Hour,
 	Logger: log, Metrics: inMetrics})
-in.LimitTx(maxOpenConns / 2) // InTx transactions open at once; keep the rest of the pool for other work
+in.LimitTx(maxOpenConns / 2)   // InTx transactions open at once; keep the rest of the pool for other work
+in.LimitTxGroup("sales", 1)    // a group of short, frequent consumers that must not wait behind long ones
 
 consumer := inbox.NewConsumer(group, inbox.ConsumerOptions{Logger: log})
 consumer.Handle("v2.order_service.sale.delete", in.InTx("v2.order_service.sale.delete", begin, deleteSale,
-	inbox.DefaultRetry))
+	inbox.DefaultRetry, inbox.InGroup("sales"), inbox.BeforeTx(readSaleStatus)))
 consumer.Handle("v2.order_service.report.build", in.Defer("v2.order_service.report.build", byCompany,
 	buildReport, inbox.RetryPolicy{}))
 <-consumer.Run(ctx) // closed once the first session is set up
@@ -148,6 +149,11 @@ other.
   outside the message. The service decides how its repositories reach that transaction (inventory joins its
   pool to it). Write the handler's events with `PushTx(ctx, tx, …)` in it, and its answer with
   `inbox.OnRow`. Each open transaction holds a connection for the whole handler, HTTP calls included.
+- **Slots and groups.** `LimitTx(n)` caps the `InTx` transactions open at once; an attempt waits for a slot
+  before it begins. `InGroup(g)` with `LimitTxGroup(g, n)` gives a consumer slots of its own, so that short,
+  frequent messages do not wait behind long ones; the groups' limits add up to the connections they can hold.
+  `BeforeTx(fn)` runs fn before each attempt takes its slot and begins: put a read over HTTP there, never in
+  the transaction. It runs again on each attempt, and for a delivery the claim then finds done.
 - **How a handler fails.** It returns the error of a transient cause (`inbox.Transient`: a lost connection, a
   timeout, a deadlock or serialization failure, too many connections, a server shutting down): the attempt
   is rolled back and runs again by its `RetryPolicy`. Or it returns nil with its failure answer (`OnRow`):
@@ -237,8 +243,8 @@ service's namespace (inventory: `billz_inventory_service_v2`); pass them as `Opt
 | `<ns>_outbox_oldest_row_age_seconds` | age of the oldest row, 0 when empty, read by every relay every 15 s |
 | `<ns>_outbox_kafka_weak_topics` | published topics on which `acks=all` can still lose a record, or that could not be described; -1 when the check did not run |
 | `<ns>_inbox_messages_total{consumer,result}` | `done`, `duplicate`, `retry`, `dead`, `skipped`, `queued` |
-| `<ns>_inbox_tx_duration_seconds{consumer}` | an `InTx` attempt's transaction |
-| `<ns>_inbox_tx_slot_wait_seconds{consumer}` | the wait for an `InTx` slot (`LimitTx`) |
+| `<ns>_inbox_tx_duration_seconds{consumer,group}` | an `InTx` attempt's transaction |
+| `<ns>_inbox_tx_slot_wait_seconds{consumer,group}` | the wait for an `InTx` slot of its group (`LimitTx`, `LimitTxGroup`) |
 | `<ns>_inbox_dead_rows` | dead rows kept, read every 60 s |
 | `<ns>_inbox_queued_oldest_age_seconds{consumer}` | the oldest queued message of a deferred consumer |
 

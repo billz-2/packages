@@ -38,15 +38,15 @@ func New(reg prometheus.Registerer, namespace string) (*Metrics, error) {
 		txSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace,
 			Name:      "inbox_tx_duration_seconds",
-			Help:      "Duration of the transaction of one attempt of a same-transaction consumer.",
+			Help:      "Duration of the transaction of one attempt of a same-transaction consumer, by its slot group.",
 			Buckets:   []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60},
-		}, []string{name}),
+		}, []string{name, "group"}),
 		txWait: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace,
 			Name:      "inbox_tx_slot_wait_seconds",
-			Help:      "Wait of a same-transaction message for one of the transaction slots its consumers share.",
+			Help:      "Wait of a same-transaction message for one of the transaction slots of its group.",
 			Buckets:   []float64{0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30},
-		}, []string{name}),
+		}, []string{name, "group"}),
 	}
 
 	var err error
@@ -96,10 +96,10 @@ func (m *Metrics) QueuedOldestAge(consumer string, seconds float64) {
 	m.queuedAge.WithLabelValues(consumer).Set(seconds)
 }
 
-func (m *Metrics) TxDuration(consumer string, seconds float64) {
-	m.txSeconds.WithLabelValues(consumer).Observe(seconds)
+func (m *Metrics) TxDuration(consumer, group string, seconds float64) {
+	m.txSeconds.WithLabelValues(consumer, group).Observe(seconds)
 }
 
-func (m *Metrics) TxSlotWait(consumer string, seconds float64) {
-	m.txWait.WithLabelValues(consumer).Observe(seconds)
+func (m *Metrics) TxSlotWait(consumer, group string, seconds float64) {
+	m.txWait.WithLabelValues(consumer, group).Observe(seconds)
 }
