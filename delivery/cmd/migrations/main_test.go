@@ -1,4 +1,4 @@
-package main //nolint:testpackage // a command's package cannot be imported
+package main
 
 import (
 	"bytes"

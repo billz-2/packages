@@ -1,4 +1,4 @@
-package delivery_test
+package delivery_test //nolint:testableexamples // Example needs PostgreSQL and Kafka: it is compiled, not run
 
 import (
 	"context"
@@ -48,9 +48,7 @@ type Config struct {
 const service = "billz_order_service"
 
 // The wiring of a service on the outbox, the inbox and the post-commit tasks, as the README's quick start
-// gives it step by step.
-//
-//nolint:testableexamples // it needs PostgreSQL and Kafka: go vet and go test compile it, nothing runs it
+// gives it step by step. It needs PostgreSQL and Kafka: go vet and go test compile it, nothing runs it.
 func Example() {
 	cfg := Config{DSN: os.Getenv("POSTGRES_DSN"), MaxOpenConns: 10, Brokers: []string{"localhost:9092"},
 		GroupID: service, HTTPAddr: ":8080"}
@@ -61,7 +59,6 @@ func Example() {
 	}
 }
 
-//nolint:funlen // the whole wiring in one place, in the order of the README
 func run(cfg Config, log *slog.Logger) error {
 	// The process context: the shutdown cancels it after the drain of the tasks, not at SIGTERM.
 	process, cancel := context.WithCancel(context.Background())

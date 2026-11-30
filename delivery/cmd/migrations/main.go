@@ -30,6 +30,9 @@ const (
 	command = module + "/cmd/migrations"
 
 	defaultWidth = 6 // migrate create -seq -digits 6
+
+	sideOutbox = "outbox"
+	sideInbox  = "inbox"
 )
 
 func main() {
@@ -105,7 +108,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 
 		return cfg, err
 	}
-	if cfg.only != "" && cfg.only != "outbox" && cfg.only != "inbox" {
+	if cfg.only != "" && cfg.only != sideOutbox && cfg.only != sideInbox {
 		err := fmt.Errorf("-only %q: want outbox or inbox", cfg.only)
 		_, _ = fmt.Fprintln(stderr, err)
 
@@ -115,9 +118,9 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	return cfg, nil
 }
 
-func (c config) outbox() bool { return c.only != "inbox" }
+func (c config) outbox() bool { return c.only != sideInbox }
 
-func (c config) inbox() bool { return c.only != "outbox" }
+func (c config) inbox() bool { return c.only != sideOutbox }
 
 // tables are the names the files create, for the check against the files already there.
 func (c config) tables() []string {
@@ -210,7 +213,7 @@ func render(cfg config, ver string, seq sequence) ([]file, error) {
 		if err != nil {
 			return nil, err
 		}
-		h := header(ver, flagsOf(cfg, "outbox"))
+		h := header(ver, flagsOf(cfg, sideOutbox))
 		files = append(files, file{seq.plus(0) + "_outbox.up.sql", h + up},
 			file{seq.plus(0) + "_outbox.down.sql", h + down})
 	}
@@ -223,7 +226,7 @@ func render(cfg config, ver string, seq sequence) ([]file, error) {
 		if cfg.outbox() {
 			k = 1
 		}
-		h := header(ver, flagsOf(cfg, "inbox"))
+		h := header(ver, flagsOf(cfg, sideInbox))
 		files = append(files, file{seq.plus(k) + "_processed_events.up.sql", h + up},
 			file{seq.plus(k) + "_processed_events.down.sql", h + down})
 	}
@@ -234,7 +237,7 @@ func render(cfg config, ver string, seq sequence) ([]file, error) {
 // flagsOf are the table flags that change a side's DDL, so that the header says how to render it again.
 func flagsOf(cfg config, side string) string {
 	var flags []string
-	if side == "outbox" {
+	if side == sideOutbox {
 		if cfg.outboxTable != "outbox" {
 			flags = append(flags, "-outbox-table "+cfg.outboxTable)
 		}
@@ -313,7 +316,7 @@ func refuseCreated(dir string, entries []os.DirEntry, tables []string) error {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		content, err := os.ReadFile(path) //nolint:gosec // a file of the directory the caller named
+		content, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}

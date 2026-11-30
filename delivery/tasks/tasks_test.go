@@ -4,8 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -58,7 +58,7 @@ func (l *recordingLog) find(level, part string) *logLine {
 }
 
 type countingMetrics struct {
-	mu                                   sync.Mutex
+	mu                                    sync.Mutex
 	started, panicked, refused, abandoned int
 }
 
@@ -144,13 +144,13 @@ func TestAfterCommit_InATxMessageRunsOnlyAfterItsCommit(t *testing.T) {
 	f := in.InTx("t", beginOn(db), func(ctx context.Context, _ *inbox.Message) error {
 		attempt++
 		tx, _ := inbox.Tx(ctx)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO effects VALUES ($1)`, fmt.Sprint(attempt)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO effects VALUES ($1)`, strconv.Itoa(attempt)); err != nil {
 			return err
 		}
 		n := attempt // taken before scheduling
 		runner.AfterCommit(ctx, func(taskCtx context.Context) {
 			var c int
-			_ = db.QueryRow(`SELECT count(*) FROM effects WHERE note = $1`, fmt.Sprint(n)).Scan(&c)
+			_ = db.QueryRow(`SELECT count(*) FROM effects WHERE note = $1`, strconv.Itoa(n)).Scan(&c)
 			_, hasTx := inbox.Tx(taskCtx)
 			got <- seen{attempt: n, committed: c == 1, tx: hasTx}
 		})
@@ -164,7 +164,8 @@ func TestAfterCommit_InATxMessageRunsOnlyAfterItsCommit(t *testing.T) {
 
 	select {
 	case s := <-got:
-		assert.Equal(t, seen{attempt: 2, committed: true}, s, "only the committed attempt's task runs, after the commit")
+		assert.Equal(t, seen{attempt: 2, committed: true}, s,
+			"only the committed attempt's task runs, after the commit")
 	case <-time.After(2 * time.Second):
 		t.Fatal("the task did not run")
 	}
@@ -266,7 +267,7 @@ func TestAfterCommit_TheTaskContextKeepsTheValuesAndEndsWithTheProcess(t *testin
 		assert.True(t, got.alive, "the end of the message does not end the task")
 		assert.Equal(t, "trace-1", got.trace, "the task keeps the message's values")
 		assert.Nil(t, got.join, "WithDetach drops the service's join to the transaction")
-		assert.ErrorIs(t, got.err, context.Canceled, "the process context ends the task")
+		require.ErrorIs(t, got.err, context.Canceled, "the process context ends the task")
 	case <-time.After(2 * time.Second):
 		t.Fatal("the cancel of the process context did not end the task")
 	}

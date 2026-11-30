@@ -3,6 +3,7 @@ package tasks_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 
 	"github.com/billz-2/packages/delivery/tasks"
@@ -14,7 +15,7 @@ type stocktaking struct {
 }
 
 func syncItems(_ context.Context, id string, items []string) {
-	fmt.Println("sync", id, items)
+	_, _ = fmt.Fprintln(os.Stdout, "sync", id, items)
 }
 
 // A handler takes what its task needs before scheduling it: the task runs after the handler returned, and the
