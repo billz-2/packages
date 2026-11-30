@@ -33,9 +33,16 @@ func TestPackagesImportOnlyTheirAllowedDependencies(t *testing.T) {
 }
 
 // allowed: the standard library, this module and sarama; cloudevents only in outbox/ce, prometheus only in
-// the *prom packages; in tests also testify, lib/pq, sqlx and uuid.
+// the *prom packages; in tests also testify, lib/pq, sqlx and uuid, and in the root's tests cloudevents and
+// prometheus.
 func allowed(pkg, imp string, test bool) bool {
 	if !strings.Contains(strings.Split(imp, "/")[0], ".") || within(imp, module) {
+		return true
+	}
+
+	// the wiring example of the module's root uses every package
+	if test && pkg == module && (within(imp, "github.com/cloudevents/sdk-go") ||
+		within(imp, "github.com/prometheus/client_golang")) {
 		return true
 	}
 
@@ -87,4 +94,12 @@ func TestAllowed(t *testing.T) {
 	assert.False(t, allowed(inbox, "github.com/prometheus/client_golang/prometheus", false))
 	assert.False(t, allowed(inbox, "github.com/cloudevents/sdk-go/v2", false))
 	assert.False(t, allowed(inbox, "github.com/lib/pq", false))
+
+	assert.True(t, allowed(module+"/tasks/tasksprom", "github.com/prometheus/client_golang/prometheus", false))
+	assert.False(t, allowed(module+"/tasks", "github.com/prometheus/client_golang/prometheus", false))
+	assert.False(t, allowed(module+"/cmd/migrations", "github.com/lib/pq", false))
+	assert.True(t, allowed(module, "github.com/prometheus/client_golang/prometheus", true))
+	assert.True(t, allowed(module, "github.com/cloudevents/sdk-go/v2", true))
+	assert.False(t, allowed(module, "github.com/prometheus/client_golang/prometheus", false))
+	assert.False(t, allowed(module, "github.com/billz-2/packages/pkg/logger", true), "nor the root module")
 }
