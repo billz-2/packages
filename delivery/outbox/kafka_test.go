@@ -408,22 +408,136 @@ func TestReportDurability_LogsAndCountsTheWeakTopics(t *testing.T) {
 	ob.ReportDurability(context.Background(), admin, []string{"strong", "rf1", "isr1", "denied"}, 2)
 
 	assert.Equal(t, 3, metrics.weak, "rf1 and isr1 are weak, denied could not be checked")
-	var errorsFor, warnsFor []string
+	var warns []string
 	for _, line := range log.lines {
-		fields := strings.Fields(line)
-		switch fields[0] {
-		case "ERROR":
-			assert.Contains(t, line, "a broker loss can stop or lose records the outbox already deleted")
-			errorsFor = append(errorsFor, line)
-		case "WARN":
-			warnsFor = append(warnsFor, line)
+		require.NotEqual(t, "ERROR", strings.Fields(line)[0],
+			"a weak topic is a standing setting, not an error: %s", line)
+		if strings.HasPrefix(line, "WARN ") {
+			warns = append(warns, line)
 		}
 	}
-	require.Len(t, errorsFor, 2)
-	assert.Contains(t, errorsFor[0]+errorsFor[1], "rf1")
-	assert.Contains(t, errorsFor[0]+errorsFor[1], "isr1")
-	require.Len(t, warnsFor, 1)
-	assert.Contains(t, warnsFor[0], "denied")
+	require.Len(t, warns, 2, "one line for the weak topics, one for the unchecked ones")
+	assert.Contains(t, warns[0], "a broker loss can stop or lose records the outbox already deleted")
+	assert.Contains(t, warns[0], "replicas=1 min_insync_replicas=2 unclean_leader_election=false (1): rf1")
+	assert.Contains(t, warns[0], "replicas=3 min_insync_replicas=1 unclean_leader_election=false (1): isr1")
+	assert.Contains(t, warns[1], "could not check the durability")
+	assert.Contains(t, warns[1], sarama.ErrTopicAuthorizationFailed.Error()+" (1): denied")
+	assert.NotContains(t, warns[0]+warns[1], "strong")
+}
+
+// warnLines returns the Warn lines and fails the test on any Error line: a weak or unchecked topic is a standing
+// setting, not an error.
+func warnLines(t *testing.T, log *recordedLog) []string {
+	t.Helper()
+	var warns []string
+	for _, line := range log.lines {
+		require.False(t, strings.HasPrefix(line, "ERROR "), line)
+		if strings.HasPrefix(line, "WARN ") {
+			warns = append(warns, line)
+		}
+	}
+
+	return warns
+}
+
+// group returns the "key (n): topics" part of a grouped log line.
+func group(t *testing.T, line, key string) string {
+	t.Helper()
+	i := strings.Index(line, key+" (")
+	require.GreaterOrEqual(t, i, 0, "no group %q in %s", key, line)
+	rest := line[i:]
+	if j := strings.Index(rest, "; "); j >= 0 {
+		rest = rest[:j]
+	}
+
+	return rest
+}
+
+// A start-up checks every published topic, and a cluster whose default leaves them all weak must not log a line
+// per topic.
+func TestReportDurability_ManyWeakTopicsMakeOneLine(t *testing.T) {
+	log, metrics := &recordedLog{}, &weakMetrics{}
+	ob, err := outbox.New(noDB{}, outbox.Options{Service: "s", Logger: log, Metrics: metrics})
+	require.NoError(t, err)
+
+	admin := &fakeAdmin{replicas: map[string]int{}, configs: map[string]map[string]string{}}
+	topics := make([]string, 0, 200)
+	for i := range 200 {
+		topic := fmt.Sprintf("v2.service.topic_%03d", i)
+		topics = append(topics, topic)
+		admin.replicas[topic] = 3
+		admin.configs[topic] = map[string]string{"min.insync.replicas": "1"}
+	}
+	ob.ReportDurability(context.Background(), admin, topics, 8)
+
+	assert.Equal(t, 200, metrics.weak)
+	warns := warnLines(t, log)
+	require.Len(t, warns, 1)
+	const isr1 = "replicas=3 min_insync_replicas=1 unclean_leader_election=false"
+	assert.Contains(t, warns[0], isr1+" (200): v2.service.topic_000, v2.service.topic_001")
+}
+
+// Once part of the topics is fixed, the line must still tell which topic has which setting.
+func TestReportDurability_GroupsTheTopicsUnderTheirSettings(t *testing.T) {
+	log := &recordedLog{}
+	ob, err := outbox.New(noDB{}, outbox.Options{Service: "s", Logger: log, Metrics: &weakMetrics{}})
+	require.NoError(t, err)
+
+	admin := &fakeAdmin{replicas: map[string]int{}, configs: map[string]map[string]string{}}
+	var topics []string
+	for i := range 6 {
+		topic := fmt.Sprintf("isr1_%d", i)
+		topics = append(topics, topic)
+		admin.replicas[topic] = 3
+		admin.configs[topic] = map[string]string{"min.insync.replicas": "1"}
+	}
+	for i := range 4 {
+		topic := fmt.Sprintf("rf1_%d", i)
+		topics = append(topics, topic)
+		admin.replicas[topic] = 1
+		admin.configs[topic] = map[string]string{"min.insync.replicas": "2"}
+	}
+	ob.ReportDurability(context.Background(), admin, topics, 4)
+
+	warns := warnLines(t, log)
+	require.Len(t, warns, 1)
+	const isr1Key, rf1Key = "replicas=3 min_insync_replicas=1 unclean_leader_election=false",
+		"replicas=1 min_insync_replicas=2 unclean_leader_election=false"
+	isr1, rf1 := group(t, warns[0], isr1Key), group(t, warns[0], rf1Key)
+	assert.True(t, strings.HasPrefix(isr1, isr1Key+" (6): "), isr1)
+	assert.True(t, strings.HasPrefix(rf1, rf1Key+" (4): "), rf1)
+	for i := range 6 {
+		assert.Contains(t, isr1, fmt.Sprintf("isr1_%d", i))
+		assert.NotContains(t, rf1, fmt.Sprintf("isr1_%d", i))
+	}
+	for i := range 4 {
+		assert.Contains(t, rf1, fmt.Sprintf("rf1_%d", i))
+		assert.NotContains(t, isr1, fmt.Sprintf("rf1_%d", i))
+	}
+}
+
+// Without the DescribeConfigs ACL every topic fails with the same cause: the line must name it once, with its
+// topics, not once per topic.
+func TestReportDurability_ManyUncheckedTopicsShareTheirError(t *testing.T) {
+	log := &recordedLog{}
+	ob, err := outbox.New(noDB{}, outbox.Options{Service: "s", Logger: log, Metrics: &weakMetrics{}})
+	require.NoError(t, err)
+
+	admin := &fakeAdmin{replicas: map[string]int{}, configErr: map[string]error{}}
+	topics := make([]string, 0, 200)
+	for i := range 200 {
+		topic := fmt.Sprintf("v2.service.topic_%03d", i)
+		topics = append(topics, topic)
+		admin.replicas[topic] = 3
+		admin.configErr[topic] = sarama.ErrClusterAuthorizationFailed
+	}
+	ob.ReportDurability(context.Background(), admin, topics, 8)
+
+	warns := warnLines(t, log)
+	require.Len(t, warns, 1)
+	cause := sarama.ErrClusterAuthorizationFailed.Error()
+	assert.Equal(t, 1, strings.Count(warns[0], cause), warns[0])
+	assert.Contains(t, warns[0], cause+" (200): v2.service.topic_000, v2.service.topic_001")
 }
 
 // A topic it could not describe counts even when the others were described: it may be weak.
