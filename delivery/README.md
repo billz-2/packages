@@ -684,8 +684,10 @@ The outbox deletes a row once Kafka acknowledged it, so the topic must keep what
   With fewer, the in-sync set can shrink to the leader, and a lost leader takes records the outbox already
   deleted: the guarantee is then that of `acks=1`.
 - `ReportDurability` checks the published topics after the start (read-only; the admin client needs the
-  `DescribeConfigs` ACL), logs an Error per weak topic and sets `outbox_kafka_weak_topics`. It never stops
-  the pod. `CheckDurability` is the same check for a script.
+  `DescribeConfigs` ACL) and sets `outbox_kafka_weak_topics`. It logs at most two Warn lines: the weak topics
+  grouped under their settings (`topics_by_settings`) and the topics it could not check grouped under their
+  error (`topics_by_error`). A weak topic is the cluster's standing setting, not an event: the alert on the
+  metric is what pages. It never stops the pod. `CheckDurability` is the same check for a script.
 - The service principal needs write ACLs on every topic it publishes: a missing one holds that topic (the
   others go on) until it is fixed.
 - With 2 of 3 replicas down the brokers refuse writes (`NOT_ENOUGH_REPLICAS`): the rows wait and go out in

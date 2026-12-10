@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/IBM/sarama"
 )
@@ -122,10 +124,12 @@ func describeDurability(admin Describer, topic string) TopicDurability {
 	return d
 }
 
-// ReportDurability logs each weak topic at Error and each one it could not check at Warn, and sets
+// ReportDurability logs, at most once each per call, one Warn line with the weak topics grouped by their settings
+// and one Warn line with the topics it could not check grouped by their error. It sets
 // Metrics.WeakTopics to the topics not known to be durable, the weak and the unchecked ones, or to -1 when it
 // checked none: no topic, a nil admin (a check that could not start), or every topic failed. It never fails: a
-// weak topic still works, as with acks=1.
+// weak topic still works, as with acks=1. A weak topic is the cluster's standing setting, not an event, so it is
+// a Warn and not an Error: the alert on the metric is what pages.
 func (o *Outbox) ReportDurability(ctx context.Context, admin Describer, topics []string, parallel int,
 ) []TopicDurability {
 	if admin == nil || len(topics) == 0 {
@@ -137,22 +141,34 @@ func (o *Outbox) ReportDurability(ctx context.Context, admin Describer, topics [
 
 	checked := CheckDurability(ctx, admin, topics, parallel)
 
-	weak, unchecked := 0, 0
+	var weak, unchecked int
+	settings, causes := map[string][]string{}, map[string][]string{}
 	for _, d := range checked {
-		if d.Err != nil {
+		switch {
+		case d.Err != nil:
 			unchecked++
-			o.log.Warn("outbox: could not check the durability of a kafka topic", "topic", d.Topic, "error", d.Err)
-
-			continue
-		}
-		if d.Weak() {
+			cause := d.Err
+			if inner := errors.Unwrap(d.Err); inner != nil {
+				cause = inner // the wrap names the topic, which the group already lists
+			}
+			causes[cause.Error()] = append(causes[cause.Error()], d.Topic)
+		case d.Weak():
 			weak++
-			o.log.Error("outbox: acks=all is weak on this topic, a broker loss can stop or lose records the outbox "+
-				"already deleted: it needs 3 replicas, min.insync.replicas 2 and no unclean leader election",
-				"topic", d.Topic, "replicas", d.Replicas, "min_insync_replicas", d.MinInsync,
-				"unclean_leader_election", d.UncleanElection)
+			key := fmt.Sprintf("replicas=%d min_insync_replicas=%d unclean_leader_election=%t",
+				d.Replicas, d.MinInsync, d.UncleanElection)
+			settings[key] = append(settings[key], d.Topic)
 		}
 	}
+	if weak > 0 {
+		o.log.Warn("outbox: acks=all is weak on these kafka topics, a broker loss can stop or lose records the "+
+			"outbox already deleted: they need 3 replicas, min.insync.replicas 2 and no unclean leader election",
+			"weak", weak, "topics_by_settings", groupsText(settings))
+	}
+	if unchecked > 0 {
+		o.log.Warn("outbox: could not check the durability of these kafka topics",
+			"unchecked", unchecked, "topics_by_error", groupsText(causes))
+	}
+
 	notDurable := weak + unchecked
 	if unchecked == len(checked) {
 		notDurable = -1
@@ -161,4 +177,27 @@ func (o *Outbox) ReportDurability(ctx context.Context, admin Describer, topics [
 	o.log.Info("outbox: kafka durability checked", "topics", topics, "weak", weak, "unchecked", unchecked)
 
 	return checked
+}
+
+// groupsText renders groups as "key (n): topic, topic; key (n): topic", the largest first, so that one log line
+// still tells which topic has which setting or error.
+func groupsText(groups map[string][]string) string {
+	keys := make([]string, 0, len(groups))
+	for k := range groups {
+		sort.Strings(groups[k])
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(groups[keys[i]]) != len(groups[keys[j]]) {
+			return len(groups[keys[i]]) > len(groups[keys[j]])
+		}
+
+		return keys[i] < keys[j]
+	})
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = k + " (" + strconv.Itoa(len(groups[k])) + "): " + strings.Join(groups[k], ", ")
+	}
+
+	return strings.Join(parts, "; ")
 }
